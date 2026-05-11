@@ -1,0 +1,138 @@
+---
+title: "07_Poisson"
+output: html_document
+---
+
+The following questions refer to the dataset ondrate.dta. This contains data on 1536 individuals living in an onchocercal zone in Nigeria, who were followed over a period up to 3 years to study the incidence of optic nerve disease (OND) and the extent to which onchocerciasis is a risk factor for OND.
+
+Use the glimpse(ondrate) and head() commands to find out what information the dataset contains
+
+```{r}
+library(here)
+library(gtsummary)
+library(haven)
+
+ondrate <- read_dta(here('data','ondrate.dta')) |> 
+  mutate(across(where(haven::is.labelled), haven::as_factor))
+
+glimpse(ondrate)
+
+head(ondrate)
+```
+
+Use the strate() function to examine the patterns of incidence of OND by age, sex and microfilarial load (a measure of the intensity of onchocercal infection). Don't forget that you will need to issue the following command before you can use survival/Poisson functions:
+
+```{r}
+# Already done!
+```
+
+(disc2 contains the outcome information, start is the date at which the person enters risk and end is the date at which the person exits risk.)
+
+Use the glm() function with the family=poisson option, fit simple Poisson regression models to estimate (separately) the crude effects of age, sex and microfilarial load on OND incidence. Compare the rate ratio estimates obtained from glm() (Poisson regression) with those obtained using
+
+```{r}
+unique(ondrate$age)
+ondrate |> 
+  filter(age %in% c('<35','35-44')) |> 
+  mh_analysis(exposure='age',outcome='disc2',
+              time='pyrs',measure='irr')
+```
+
+RR = 2.44 for age using the method above
+
+```{r}
+model_age <- glm(data=ondrate,disc2~age+offset(log(pyrs)) ,family=poisson())
+tbl_regression(model_age,exponentiate=TRUE)
+```
+
+Again RR = 2.44 using the Poisson method
+
+```{r}
+model_sex <- glm(data=ondrate,disc2~sex+offset(log(pyrs)) ,family=poisson())
+tbl_regression(model_sex,exponentiate=TRUE)
+```
+
+```{r}
+model_mfl <- glm(data=ondrate,disc2~mfpermg+offset(log(pyrs)) ,family=poisson())
+tbl_regression(model_mfl,exponentiate=TRUE)
+```
+
+Are either age or sex associated with microfilarial load? Which, if either, are likely to confound the association between microfilarial load and incidence of OND?
+
+```{r}
+table(ondrate$age,ondrate$mfpermg)
+# Age associated with mfpermg
+table(ondrate$sex,ondrate$mfpermg)
+# Sex associated with mfpermg
+```
+Use Poisson regression to obtain rate ratio estimates for microfilarial load with disc 2 as the outcome
+
+```{r}
+model1<-glm(data=ondrate,disc2~mfpermg+offset(log(pyrs)),family=poisson())
+tbl_regression(model1,exponentiate=TRUE)
+# 1-9.99   0.98
+# 10+.     2.61
+```
+
+
+Then adjusted for age ONLY
+
+```{r}
+model2<-glm(data=ondrate,disc2~mfpermg+age+offset(log(pyrs)),family=poisson())
+tbl_regression(model2,exponentiate=TRUE)
+
+# 1-9.99   0.91
+# 10+.     2.28
+```
+
+Adjusted for sex ONLY
+
+```{r}
+model3<-glm(data=ondrate,disc2~mfpermg+sex+offset(log(pyrs)),family=poisson())
+tbl_regression(model3,exponentiate=TRUE)
+
+# 1-9.99   0.98
+# 10+.     2.59
+```
+
+Adjusted for sex AND age
+
+```{r}
+model4<-glm(data=ondrate,disc2~mfpermg+age+sex+offset(log(pyrs)),family=poisson())
+tbl_regression(model4,exponentiate=TRUE)
+
+# 1-9.99   0.92
+# 10+.     2.28
+```
+
+There is indication of confounding by age but not by sex
+
+Poisson regression models assume, unless you include interaction terms, that effects of different variables combine multiplicatively. Is there any evidence of an interaction between age and microfilarial load? Between sex and microfilarial load?
+
+Any evidence of age as an effect modifier?
+
+```{r}
+model_age_interaction<-glm(data=ondrate,disc2~mfpermg*age+sex+offset(log(pyrs)),family=poisson())
+tbl_regression(model_age_interaction,exponentiate=TRUE)
+
+library(lmtest)
+
+lrtest(model_age_interaction,model4)
+# No evidence of effect modification by age
+```
+
+Any evidence of sex as an effect modifier?
+
+```{r}
+model_sex_interaction<-glm(data=ondrate,disc2~mfpermg*sex+age+offset(log(pyrs)),family=poisson())
+tbl_regression(model_sex_interaction,exponentiate=TRUE)
+
+lrtest(model_sex_interaction,model4)
+# No evidence of effect modification by age
+```
+
+
+
+
+
+

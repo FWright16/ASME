@@ -1,0 +1,309 @@
+---
+title: "Stratifying by Time"
+output: html_document
+---
+
+In this session we practice carrying out a Lexis expansion in R and analysing the data once the expansion is complete.
+
+**Objectives:**
+
+- To appreciate the need for changing the time scale from "time since entry" to "current age"
+- To practice expanding the data on age using `splitLexis`
+- To calculate a rate ratio (RR) for exposed versus unexposed subjects within each current-age subgroup
+- To obtain an adjusted RR using the Mantel-Haenszel method
+- To compute SMRs and their 95% confidence intervals
+
+---
+
+## Setup
+
+Load required packages. The `lshtmR` package is installed from the local source if not already present.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(haven)
+library(tidyverse)
+library(Epi)
+library(here)
+library(remotes)
+
+if (!requireNamespace("lshtmR", quietly = TRUE)) {
+  remotes::install_local(
+    here('scripts', 'lshtmR-main'),
+    upgrade     = 'never',
+    dependencies = FALSE,
+    force       = TRUE
+  )
+}
+
+library(lshtmR)
+```
+
+---
+
+## 1. Read and prepare the data
+
+Import the Whitehall cohort data and convert the date variables to decimal calendar years using `Epi::cal.yr()`. This puts entry, exit, and birth dates on the same numeric scale, making arithmetic (e.g. computing age at entry) straightforward.
+
+Variables of interest:
+
+- **Outcome:** death from cardiac event (`chd`, 0 = alive, 1 = dead)
+- **Exposure:** job grade (`grade`, 1 = higher, 2 = lower)
+- **Dates:** `timebth` (date of birth), `timein` (date of study entry), `timeout` (date of exit)
+
+```{r}
+whitehall <- read_stata(here('data', 'WHITEHAL.dta'))
+```
+
+Factorise categorical variables and add value labels using the dataset help file:
+
+```{r}
+whitehall <- whitehall |>
+  mutate(
+    id     = as.integer(id),
+    all    = as.integer(all),
+    chd    = as.integer(chd),
+    grade  = factor(grade,  levels = c(1, 2), labels = c("higher", "lower")),
+    grade4 = factor(grade4, levels = c(1, 2, 3, 4),
+                    labels = c("admin", "profess", "clerical", "other")),
+    smok   = factor(smok,   levels = c(1, 2, 3, 4, 5),
+                    labels = c("never", "ex", "1-14/day", "15-24/day", "25+/day")),
+    cholgrp = factor(cholgrp),
+    sbpgrp  = factor(sbpgrp)
+  )
+```
+
+Convert date variables to decimal calendar years. This puts entry, exit, and birth dates on the same numeric scale, making age arithmetic straightforward:
+
+```{r}
+whitehall <- whitehall |>
+  mutate(
+    timein_calyr  = Epi::cal.yr(timein),
+    timebth_calyr = Epi::cal.yr(timebth),
+    timeout_calyr = Epi::cal.yr(timeout)
+  )
+```
+
+---
+
+## 2. Rates by grade — time since entry as timescale
+
+Set up a Lexis object with **time since entry** as the origin (entry = 0 for everyone). This is the default timescale before we change to current age.
+
+```{r}
+wh_lex <- Lexis(
+  entry       = list(time = timein_calyr - timein_calyr),
+  exit        = list(time = timeout_calyr - timein_calyr),
+  exit.status = factor(chd, labels = c('Alive', 'Dead')),
+  data        = whitehall
+)
+```
+
+Compute CHD incidence rates stratified by employment grade:
+
+```{r}
+strate(data = wh_lex, strata = 'grade', event = 'chd', time = 'lex.dur', per = 1000)
+```
+Rate per 1000 for higher grade (4.4) and lower grade (8.8)
+
+
+Calculate the crude rate ratio (grade 2 vs grade 1):
+
+```{r}
+8.8093 / 4.4252
+```
+
+The rate of CHD is almost twice as high in lower-grade (grade 2) workers compared to higher-grade (grade 1) workers (crude RR ≈ 1.99).
+
+Examine the Lexis variables created for participant id 5001:
+
+```{r}
+wh_lex |>
+  filter(id == 5001) |>
+  select(id, lex.Cst, lex.Xst, lex.dur)
+```
+
+`lex.Cst` is the status at entry to the interval, `lex.Xst` is the status at exit, and `lex.dur` is the duration of follow-up in years.
+
+---
+
+## 3. Changing to current age as timescale
+
+To use current (attained) age as the timescale, we set the **origin to date of birth**. Entry and exit are now expressed as ages rather than time since study entry.
+
+```{r}
+wh_lex_age <- Lexis(
+  entry       = list(age      = timein_calyr  - timebth_calyr,
+                     calendar = timein_calyr),
+  exit        = list(age      = timeout_calyr - timebth_calyr),
+  exit.status = factor(chd, labels = c('Alive', 'Dead')),
+  data        = whitehall
+)
+```
+
+Examine id 5001 to see what has changed — entry and exit are now in years of age:
+
+```{r}
+wh_lex_age |>
+  filter(id == 5001) |>
+  select(id, age, lex.dur, lex.Cst, lex.Xst)
+```
+
+The `age` column now shows the participant's age at study entry, and `lex.dur` still records their total follow-up duration. Previously these values were on the time-since-entry scale (entry always = 0); now they reflect the participant's actual age.
+
+---
+
+## 4. Lexis expansion — splitting by age band
+
+Before splitting, examine the original record for id 5001:
+
+```{r}
+whitehall |>
+  filter(id == 5001) |>
+  select(id, chd, timebth, timein, timeout)
+```
+
+Use `splitLexis` to divide each person's follow-up into intervals defined by age bands: 5-year groups between age 50 and 80, with a single 10-year group for the youngest (40–50) and oldest (80–90).
+
+```{r}
+age_breaks <- c(40, 50, 55, 60, 65, 70, 75, 80, 90)
+
+wh_lex_split <- splitLexis(lex = wh_lex_age, breaks = age_breaks, time.scale = 'age')
+```
+
+After splitting, the `chd` column retains its original value (1) in **all** rows for a participant who died — not just the terminal interval. Using `chd` directly as the event after splitting would therefore overcount deaths. Instead, we derive a correct event indicator from `lex.Xst`, which is set to `'Dead'` only in the terminal interval:
+
+```{r}
+wh_lex_split <- wh_lex_split |>
+  mutate(event_num = as.numeric(lex.Xst == 'Dead'))
+```
+
+Check what happened to id 5001 — one record has expanded into multiple rows, one per age band:
+
+```{r}
+wh_lex_split |>
+  filter(id == 5001)
+```
+
+Examine the key Lexis variables for id 5001 to confirm the event is recorded only in the terminal interval:
+
+```{r}
+wh_lex_split |>
+  filter(id == 5001) |>
+  select(id, age, lex.Cst, lex.Xst, lex.dur, event_num)
+```
+
+---
+
+## 5. Verifying the expansion has not corrupted the data
+
+Tabulate `lex.Xst` to confirm the total number of events is unchanged:
+
+```{r}
+table(wh_lex_split$lex.Xst)
+# Expected: 6766 Alive, 154 Dead
+```
+
+Rerun the analysis by grade using the split data — results must match those from step 2:
+
+```{r}
+strate(data = wh_lex_split, strata = 'grade', event = 'event_num', time = 'lex.dur', per = 1000)
+```
+
+The rates and RR are identical to step 2, confirming that the total follow-up time and total number of events have not changed.
+
+---
+
+## 6. Age-band specific rates
+
+Create an `ageband` variable from the left boundary of each interval and tabulate rates by age:
+
+```{r}
+wh_lex_split$ageband <- timeBand(wh_lex_split, 'age', 'left')
+
+strate(data = wh_lex_split, strata = 'ageband', event = 'event_num', time = 'lex.dur', per = 1000)
+```
+
+**Effect of age on CHD mortality:** The rate of CHD mortality increases substantially with age. This is consistent with age being one of the strongest risk factors for coronary heart disease. The increase across age bands makes it clear why age needs to be accounted for when comparing rates between groups.
+
+---
+
+## 7. Age-adjusted Mantel-Haenszel rate ratio
+
+Use `mh_analysis()` to calculate stratum-specific rate ratios by age band and a pooled Mantel-Haenszel age-adjusted RR:
+
+```{r}
+stratifiedRRs <- mh_analysis(
+  data     = wh_lex_split,
+  exposure = "grade",
+  outcome  = "event_num",
+  time     = "lex.dur",
+  strata   = "ageband",
+  measure  = "irr"
+)
+```
+
+**Assessing effect modification:** Examine the stratum-specific RRs above. If they are broadly consistent across age bands, the effect of grade on CHD mortality does not vary markedly by age, and we can summarise the association with a single pooled estimate. If the homogeneity test p-value is large (non-significant), there is no strong evidence of interaction — the stratum-specific estimates need not be reported separately, and the MH-adjusted summary RR is the appropriate measure to report.
+
+**Does age confound the relationship between job grade and CHD mortality?**
+
+Yes. Lower-grade workers are on average older than higher-grade workers, and older age is strongly associated with higher CHD mortality. Because grade is associated with both the exposure (employment grade) and the outcome (CHD), age is a confounder. The crude RR from step 2 (≈ 1.99) does not adjust for this, so it overestimates the independent effect of grade. The Mantel-Haenszel adjusted RR above provides a better estimate of the grade–CHD association after accounting for the confounding effect of age.
+
+---
+
+## 8. Standardised Mortality Ratios (SMRs)
+
+An SMR compares the **observed** number of deaths in a group to the number **expected** if that group had experienced the same age-specific rates as a reference population. An SMR > 1 means more deaths than expected; an SMR < 1 means fewer.
+
+Here we use the overall Whitehall cohort age-specific rates as the reference standard (indirect standardisation).
+
+**Step 1:** Calculate overall age-band-specific rates from the whole cohort:
+
+```{r}
+overall_rates <- wh_lex_split |>
+  group_by(ageband) |>
+  summarise(
+    total_events = sum(event_num),
+    total_pyears = sum(lex.dur),
+    .groups      = 'drop'
+  ) |>
+  mutate(std_rate = total_events / total_pyears)
+
+overall_rates
+```
+
+**Step 2:** For each grade, apply the overall age-specific rates to the grade's person-time to obtain expected deaths:
+
+```{r}
+smr_data <- wh_lex_split |>
+  group_by(grade, ageband) |>
+  summarise(
+    observed = sum(event_num),
+    pyears   = sum(lex.dur),
+    .groups  = 'drop'
+  ) |>
+  left_join(overall_rates |> select(ageband, std_rate), by = 'ageband') |>
+  mutate(expected = pyears * std_rate)
+
+smr_data
+```
+
+**Step 3:** Sum observed and expected deaths by grade, then compute SMRs and 95% confidence intervals using the exact Poisson method:
+
+```{r}
+smr_summary <- smr_data |>
+  group_by(grade) |>
+  summarise(
+    observed = sum(observed),
+    expected = sum(expected),
+    .groups  = 'drop'
+  ) |>
+  mutate(
+    SMR      = observed / expected,
+    ci_lower = qchisq(0.025, 2 * observed)           / 2 / expected,
+    ci_upper = qchisq(0.975, 2 * (observed + 1))     / 2 / expected
+  )
+
+smr_summary
+```
+
+**Interpretation:** An SMR of 1.0 would indicate mortality identical to the overall cohort. Grade 1 (higher grade) should have an SMR < 1 (fewer deaths than the average), and grade 2 (lower grade) should have an SMR > 1 (more deaths than the average), reflecting the excess mortality in lower-grade workers. The 95% CIs allow us to assess whether these differences are statistically significant — if the CI excludes 1, the difference is significant at the 5% level.

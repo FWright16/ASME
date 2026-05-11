@@ -1,0 +1,16 @@
+^Expanded Whitehall data for SMR analysis^
+
+The data in ^whitehal^, referring to a 10% sample of the
+complete records in the full study, were expanded according to
+5-year age and period categories, stset was defined for CHD mortality 
+and the resulting file saved as ^whchd.dta^..
+   
+   ^ageband^      current age grouped from 50-54 to 80-84
+   ^rate^         E&W CHD mortality rates
+   ^period^       calendar period grouped from 1970-74 to 1985-89
+   ^chd^          indicator of CHD mortality (0= alive, 1=CHD death)
+   ^grade^        grade of work. 2 levels:
+                  1=admin&professional/executive; 2=clerical&other
+
+
+

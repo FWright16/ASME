@@ -1,0 +1,447 @@
+---
+title: "Session 9: Further Analysis of Cohorts"
+subtitle: "Advanced Statistical Methods in Epidemiology"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Setup
+
+Load all required packages at the start of your session:
+
+```{r packages}
+library(haven)       # read Stata files
+library(gtsummary)   # create regression tables
+library(tidyverse)   # data wrangling
+library(survival)    # Cox regression
+library(ggsurvfit)   # survival plots
+library(here)
+
+# Limit significant digits, remove scientific notation
+options(digits = 2, scipen = 9)
+```
+
+---
+
+## Question 1 — Cox regression: time since entry
+
+**Task:** Use the data in `dietlsh.dta` to estimate the effect of `hieng` (high energy) on `chd` (coronary heart disease) when the time scale is set equal to **time since entry** using `coxph()` from the `survival` package.
+
+### Solution
+
+Load the data and ensure labelled variables are converted to factors. Also create some
+additional variables that will be needed later in the practical:
+
+```{r q1-load}
+dietlsh <- haven::read_stata(here("data","DIETLSH.dta")) |>
+  mutate(across(where(is.labelled), as_factor))
+
+diet <- dietlsh |>
+  mutate(
+    hieng     = factor(hieng, levels = c(0, 1), labels = c("normal", "high-energy")),
+    fibre_cat = cut_number(fibre, 3)
+  )
+```
+
+Fit the Cox model and display results as a regression table with 95% CIs:
+
+```{r q1-cox}
+cox_mod <- coxph(Surv(time = fup, event = chd) ~ hieng, data = diet)
+
+tbl_regression(cox_mod, exponentiate = TRUE) |>
+  add_n(location = "level") |>
+  add_nevent(location = "level")
+```
+
+> **Interpretation:** High energy intake is estimated to reduce the CHD mortality rate by
+> about 52% (95% CI 29% to 95%). Using `summary(cox_mod)` will also confirm there are
+> 337 individuals and 46 events in the dataset.
+
+---
+
+## Question 2 — Checking the proportional hazards assumption graphically
+
+**Task:** Examine the proportionality assumption using a **Nelson-Aalen (cumulative hazard)
+plot** using the `ggsurvfit` package. Does the proportionality assumption appear to be valid?
+
+### Solution
+
+A Nelson-Aalen plot displays the cumulative hazard over time for each exposure group. Under
+the proportional hazards (PH) assumption the two lines should be approximately **parallel**
+on the log scale.
+
+```{r q2-naplot}
+survfit2(Surv(time = fup, event = chd) ~ hieng, data = diet) |>
+  ggsurvfit(type = "cumhaz") +
+  scale_y_log10() +
+  labs(title = "Nelson-Aalen plot: time since entry time-scale")
+```
+
+> **Note:** `ggsurvfit()` accepts several `type` options:
+>
+> | `type`      | Plot                              |
+> |-------------|-----------------------------------|
+> | `"survival"`| Kaplan–Meier survival curve       |
+> | `"risk"`    | Cumulative incidence              |
+> | `"cumhaz"`  | Nelson-Aalen cumulative hazard    |
+> | `"cloglog"` | Complementary log-log survival    |
+>
+> The PH assumption is on the *log scale*, so always transform the y-axis with `scale_y_log10()`.
+
+> **Interpretation:** On the time-since-entry scale the two lines are quite parallel, suggesting
+> the PH assumption is reasonable.
+
+---
+
+## Question 3 — Formal test of proportionality (interaction with time bands)
+
+**Task:** Confirm your graphical conclusion with an **interaction test**. Use `survSplit()` to
+create time bands, then test the `hieng × timeband` interaction using `coxph()` and
+`anova()` for the likelihood ratio test (LRT).
+
+### Solution
+
+First check the range of follow-up times:
+
+```{r q3-summary}
+summary(diet$fup)
+```
+
+Split the data at sensible cut-points and fit a Cox model with an interaction term:
+
+```{r q3-interaction}
+diet_split <- survSplit(
+  Surv(time = fup, event = chd) ~ .,
+  data    = diet,
+  cut     = c(0, 10, 21),
+  episode = "timegroup"
+)
+
+diet_split$timegroup <- as.factor(diet_split$timegroup)
+
+mod1 <- coxph(
+  Surv(time = tstart, time2 = fup, event = chd) ~ hieng * timegroup,
+  data = diet_split,
+  ties = "breslow"   # Stata default
+)
+
+summary(mod1)
+anova(mod1)
+```
+
+> **Interpretation:** There is little evidence that the effect of `hieng` is non-proportional
+> on the time-since-entry scale (p > 0.05 for the interaction), consistent with the graphical
+> assessment in Q2.
+
+---
+
+## Question 4 — Cox regression: attained age as the time-scale
+
+**Task:** Re-examine Questions 1 and 2 using **attained age** as the time-scale.
+Is the proportionality assumption still valid? What are the problems with assessing proportionality graphically when using age as the time-scale?
+
+> **Hint:** Use the `origin` argument in `Surv()` to set the age origin directly, rather than
+> having to create new variables by hand.
+
+### Solution
+
+Fit the Cox model with attained age as the time-scale:
+
+```{r q4-cox-age}
+cox_mod_age <- coxph(
+  Surv(
+    time   = as.numeric(doe),
+    time2  = as.numeric(dox),
+    origin = as.numeric(dob),
+    event  = chd
+  ) ~ hieng,
+  data = diet
+)
+
+tbl_regression(cox_mod_age, exponentiate = TRUE) |>
+  add_n(location = "level") |>
+  add_nevent(location = "level")
+```
+
+Now inspect the Nelson-Aalen plot on the age scale (converting dates to years):
+
+```{r q4-naplot-age}
+survfit2(
+  Surv(
+    time   = as.numeric(doe) / 365.25,
+    time2  = as.numeric(dox) / 365.25,
+    origin = as.numeric(dob) / 365.25,
+    event  = chd
+  ) ~ hieng,
+  data = diet
+) |>
+  ggsurvfit(type = "cumhaz") +
+  scale_y_log10() +
+  labs(title = "Nelson-Aalen plot: attained age time-scale",
+       x = "Age (years)")
+```
+
+> **Interpretation:** The estimated effect of `hieng` is similar to Q1. However, the lines
+> do not appear parallel on the age scale. This is largely a **sparse-data artefact**: the
+> median age at entry was ~48.8 years, so there are very few individuals at young ages.
+> Early events are based on very small risk sets, making the hazard estimates unreliable and
+> producing noisy cumulative hazard curves.
+>
+> **Conclusion:** Nelson-Aalen plots are most useful for assessing PH when there is no
+> delayed entry — i.e. when the time-scale is time since entry into the study.
+
+---
+
+## Question 5 — Formal proportionality test on the age scale
+
+**Task:** Assess the proportionality assumption on the attained-age scale by including an interaction between time period and `hieng`, using a similar approach to Q3.
+
+### Solution
+
+Create age at entry and age at exit variables, then find the median event age to split on:
+
+```{r q5-age-vars}
+diet <- diet |>
+  mutate(
+    age_entry = as.numeric(doe - dob) / 365.25,
+    age_exit  = as.numeric(dox - dob) / 365.25
+  )
+
+# Find median age at event to get roughly equal event numbers per band
+diet |>
+  filter(chd == 1) |>
+  summarise(median_age_event = median(age_exit))
+```
+
+Split at the median event age (~59.7 years), fit a model with interaction, and test:
+
+```{r q5-interaction}
+diet_split_age <- survSplit(
+  Surv(time = age_entry, time2 = age_exit, event = chd) ~ .,
+  data    = diet,
+  cut     = c(59.7),
+  episode = "timegroup"
+)
+
+diet_split_age$timegroup <- as.factor(diet_split_age$timegroup)
+
+mod2 <- coxph(
+  Surv(time = age_entry, time2 = age_exit, event = chd) ~ hieng * timegroup,
+  data = diet_split_age,
+  ties = "breslow"
+)
+
+anova(mod2)
+```
+
+You can also inspect the Schoenfeld residuals using `cox.zph()` (no interaction needed in the base model here):
+
+```{r q5-schoenfeld}
+cox.zph(cox_mod_age)
+plot(cox.zph(cox_mod_age))
+```
+
+---
+
+## Question 6 — Categorical fibre variable: time since entry and attained age
+
+**Task:** Create a categorical variable `fibre_cat` containing the fibre content of the diet
+in **thirds**. Examine the effect of `fibre_cat` using:
+
+- (i) time since entry as the time-scale
+- (ii) attained age as the time-scale
+- (iii) a side-by-side table comparing both
+
+> **Hint:** Use `cut_number(fibre, 3)` (already created in Q1 setup), or manually find
+> cut-points with `quantile(dietlsh$fibre, c(1/3, 2/3))` and apply with `mutate()` +
+> `case_when()`.
+
+### Solution
+
+Check the distribution of the fibre thirds variable:
+
+```{r q6-check}
+table(diet$fibre_cat)
+```
+
+#### (i) Time since entry
+
+```{r q6-fup-model}
+cox_mod_fup <- coxph(Surv(time = fup, event = chd) ~ fibre_cat, data = diet)
+
+tbl_fup <- tbl_regression(cox_mod_fup, exponentiate = TRUE) |>
+  add_n(location = "level") |>
+  add_nevent(location = "level")
+
+tbl_fup
+```
+
+Nelson-Aalen plot:
+
+```{r q6-fup-naplot}
+survfit2(Surv(time = fup, event = chd) ~ fibre_cat, data = diet) |>
+  ggsurvfit(type = "cumhaz") +
+  scale_y_log10() +
+  labs(title = "Nelson-Aalen plot by fibre tertile: time since entry")
+```
+
+> **Note:** With three groups and relatively few events the curves are hard to interpret
+> visually. Conduct a formal interaction test and Schoenfeld residual test:
+
+```{r q6-fup-interaction}
+diet |>
+  filter(chd == 1) |>
+  summarise(median_fup_event = median(fup))
+
+diet_split_fibre <- survSplit(
+  Surv(time = fup, event = chd) ~ .,
+  data    = diet,
+  cut     = c(6.8),   # approximate median event time
+  episode = "timegroup"
+)
+
+diet_split_fibre$timegroup <- as.factor(diet_split_fibre$timegroup)
+
+mod3 <- coxph(
+  Surv(time = tstart, time2 = fup, event = chd) ~ fibre_cat * timegroup,
+  data = diet_split_fibre,
+  ties = "breslow"
+)
+
+anova(mod3)
+```
+
+```{r q6-fup-schoenfeld}
+cox.zph(cox_mod_fup)
+plot(cox.zph(cox_mod_fup))
+```
+
+> **Interpretation:** Both the interaction test and Schoenfeld residuals provide little evidence
+> against the PH assumption on the time-since-entry scale.
+
+#### (ii) Attained age
+
+```{r q6-age-model}
+cox_mod_age_fibre <- coxph(
+  Surv(
+    time   = as.numeric(doe),
+    time2  = as.numeric(dox),
+    origin = as.numeric(dob),
+    event  = chd
+  ) ~ fibre_cat,
+  data = diet
+)
+
+tbl_age <- tbl_regression(cox_mod_age_fibre, exponentiate = TRUE) |>
+  add_n(location = "level") |>
+  add_nevent(location = "level")
+
+tbl_age
+```
+
+```{r q6-age-schoenfeld}
+cox.zph(cox_mod_age_fibre)
+plot(cox.zph(cox_mod_age_fibre))
+```
+
+#### (iii) Side-by-side comparison
+
+```{r q6-merge-tables}
+tbl_merge(
+  list(tbl_fup, tbl_age),
+  tab_spanner = c("**Time since entry**", "**Age**")
+)
+```
+
+---
+
+## Question 7 — PBC data: treatment, bilirubin, and cirrhosis
+
+**Task:** Use the PBC dataset (`pbc1bas.dta`).
+
+1. Set up the survival object (time in study as the time-scale).
+2. Examine separately the effects of **treatment**, **bilirubin**, and **cirrhosis**.
+3. Fit a **multivariate model** with all three variables.
+4. What happens to the estimated rate ratios? Is time in study the most appropriate
+   time-scale?
+
+### Solution
+
+Load and clean the data:
+
+```{r q7-load}
+pbc <- haven::read_stata("datasets/PBC1BAS.DTA")
+
+pbc <- pbc |>
+  mutate(
+    death = d,
+    treat = factor(treat, levels = c(1, 2), labels = c("placebo", "azath")),
+    cenc0 = factor(cenc0, levels = c(0, 1), labels = c("no", "yes")),
+    cir0  = factor(cir0,  levels = c(0, 1), labels = c("no", "yes")),
+    gh0   = factor(gh0,   levels = c(0, 1), labels = c("no", "yes")),
+    asc0  = factor(asc0,  levels = c(0, 1), labels = c("no", "yes"))
+  ) |>
+  select(-d)
+
+summary(pbc)
+table(pbc$death)
+```
+
+> **Note:** `time` represents time in the study in years. The origin defaults to 0 (time of
+> entry is 0 for everyone). There are 184 patients, 96 deaths, and follow-up ranges from
+> 0 to 11.6 years.
+
+#### Unadjusted effect of treatment
+
+```{r q7-treat}
+mod_tto <- coxph(Surv(time, death) ~ treat, data = pbc)
+summary(mod_tto)
+```
+
+> **Interpretation:** Little evidence for an effect of treatment (HR = 0.86, 95% CI 0.57–1.28,
+> p = 0.45). The assumption is that this effect is **constant** over the entire follow-up period.
+
+#### Adjusting for bilirubin (`logb0`)
+
+```{r q7-bilir}
+mod_tto1 <- coxph(Surv(time, death) ~ treat + logb0, data = pbc)
+summary(mod_tto1)
+```
+
+> **Interpretation:** After adjusting for bilirubin (a strong prognostic factor that was not
+> evenly distributed between arms at baseline), there is now stronger evidence for a
+> protective effect of treatment (HR = 0.65, 95% CI 0.43–0.99, p = 0.044).
+
+#### Further adjustment for cirrhosis (`cir0`)
+
+```{r q7-multivar}
+mod_tto2 <- coxph(Surv(time, death) ~ treat + logb0 + cir0, data = pbc)
+summary(mod_tto2)
+```
+
+> **Interpretation:** Adding cirrhosis at entry has little further effect on the treatment
+> estimate (~37% reduction in mortality, accounting for both bilirubin and cirrhosis).
+>
+> **Time-scale:** Time since randomisation (time in study) is the appropriate time-scale
+> for a **randomised controlled trial**, as it aligns with the study design and the causal
+> question of interest.
+
+---
+
+## Key Points
+
+- The assumption of **multiplicative (proportional) effects**, on which the Cox regression model is based, should always be assessed. The simplest approach is graphical inspection of **Nelson-Aalen plots** on the **log scale**, especially effective when using time since entry (no delayed entry).
+
+- The **time-scale** chosen for analysis can affect both the estimated relative effects and the apparent validity of the PH assumption. Use the time-scale that best aligns with the study design and scientific question.
+
+- When the PH assumption does not hold, more complex models can be used — for example, **Poisson models with interactions** between the exposure and the time-scale, or stratified Cox models.
+
+- **Schoenfeld residual plots** (`cox.zph()`) provide a complementary formal test of the PH assumption and are especially useful when graphical assessment is inconclusive.

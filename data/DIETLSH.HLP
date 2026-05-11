@@ -1,0 +1,35 @@
+^Diet and heart disease^
+
+These data arose from a pilot study of the use of a weighed diet over
+7 days in epidemiological studies. The data in ^diet^ relate subsequent 
+incidence of coronary heart disease (CHD) to dietary energy intake.
+
+^Morris JN, Marr JW, Clayton DG^
+^Diet and heart: a postscript^
+^ BMJ, 1977, 2, 1307-14.^
+
+
+^id^          identity number
+^doe^         date of entry
+^dox^         date of exit
+^dob^         date of birth
+^fail^        code for outcome: 1 3 13 = CHD
+^job^         0=driver 1=conductor 2=bank
+^month^       month when weighed dietary survey took place
+^energy^      total energy (kcals/day)
+^height^      height(cms)
+^weight^      weight(kgs)
+^fat^         total fat content of diet in g/day
+^fibre^       total fibre content of diet in g/day
+^chd^         CHD indicator (1=yes,0=no)
+^hieng^       1 if energy>27.5, 0 otherwise
+^eng3^        energy grouped into 3 categories with cut-points 
+	    min/25/30/max coded  0, 1, 2.
+^htgroup^     height grouped into 5 categories with cut-points
+	    min/165/170/175/180/max coded 0, 1, 2, 3, 4
+^eng3m^       same as eng3 but coded with the mean energy
+	    for each category
+^agein^       age at entry
+^ageout^      age at exit
+^fup^         follow-up time
+

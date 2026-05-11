@@ -1,0 +1,15 @@
+^Magnesium to prevent mortality following acute myocardial infarction^
+
+These data were kindly provided by Dr Matthias Egger and update those in
+(BMJ 1995: 310; 752-754)
+
+^trial^                   Trial number            
+^logrr^                   Log risk ratio
+^selogrr^                 Standard error of log risk ratio 
+^trialnam^                Name of trial (based on author)           
+^year^                    Year in which trial published
+^pop1^                    Treated population
+^deaths1^                 Deaths among treated population
+^pop0^                    Treated population
+^deaths0^                 Deaths among treated population
+

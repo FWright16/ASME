@@ -1,0 +1,247 @@
+---
+title: "Session 8: Cox Regression for Cohort Studies"
+output: html_document
+---
+
+# Setup
+
+Load required packages.
+
+```{r}
+library(haven)
+library(survival)
+library(gtsummary)
+library(tidyverse)
+library(janitor)
+library(lshtmR) # From GitHub
+```
+
+---
+
+# Part 1: Trinidad Cohort (`trinmlsh`)
+
+## 1.1 Load Data and Create Follow-up Time Variable
+
+Read in `trinmlsh.dta`. The variables `timein` and `timeout` hold the dates of entry and exit into the study; `death` is the all-cause mortality indicator.
+
+Create a follow-up time variable in years using `mutate()`, and sort the records by follow-up time (as in Figure 4).
+
+```{r}
+trinidad <- read_dta(here('data','TRINMLSH.DTA'))
+
+# trinidad <- trinidad |> 
+#   mutate(follow_up_yrs=as.numeric(timeout-timein)/365.25)
+# But this is already listed in the dataset as years
+
+summary(trinidad$years)
+
+sum(trinidad$death)
+```
+
+There are 88 deaths in this cohort. When the timescale is follow-up time, the first entry is at 0 and the last exit is at 9.8 years.
+
+## 1.2 Examine the Effect of Smoking on All-Cause Mortality
+
+Recode `smokenum` into three categories:
+
+- `0` = non-smoker
+- `1` = ex-smoker
+- `2` = current smoker
+
+Then examine the effect of smoking on all-cause mortality using `strate()` and `coxph()`.
+
+```{r}
+sum(is.na(trinidad$smokenum)) # Only one missing smokenum observation
+
+trinidad <- trinidad |> 
+  mutate(smoke=case_when(
+    smokenum==0~0,
+    smokenum==1~1,
+    smokenum>=2~2
+  ))
+
+
+strate(data = trinidad, strata = 'smoke', event = 'death', time = 'years', per = 1000)
+
+coxph(Surv(years,death) ~factor(smoke),data=trinidad) |> 
+  tbl_regression(exponentiate=TRUE)
+```
+
+The estimates rate ratios are: 1.29 (0.72-2.32) and 1.75 (1.09-2.81), respectively. The likelihood ratio test indicates some weak evidence for the effect of smoking status (use the LRT p-value from summary())
+
+## 1.3 Assess Trend and Present Results
+
+Using the rates and rate ratios from Part 1.2:
+
+- Can you see a trend in the relationship between smoking category and all-cause mortality?
+- How would you assess this trend more formally?
+- How would you present the results from the analyses in Parts 1.2 and 1.3?
+
+There seems to be an increase in rates from the lower (non-smokers) to the higher (current smokers) category. There is a clear ordering in the categories and to assess this more formally we perform a trend test (by fitting smoking status as a quantitative exposure variable)
+
+```{r}
+coxph(Surv(years,death)~smoke,data=trinidad) |> 
+  tbl_regression(exponentiate = TRUE)
+```
+
+Note the HR is that estimated for a one unit increase in smoking status i.e. from the non-smoking to the ex-smoking category or from the ex-smoking to the current smoking category. Therefore the estimated HR from the non-smoking to the current category is 1.324 X 1.324 = 1.75. We see that a trend across groups fits the data very well. There may well be interest in presenting the categories of smoking separately and one way might be as follows:
+
+```{r}
+library(knitr)
+tibble(
+  'Smoking Status'=c('Non-smoker','Ex-smoker','Current smoker'),
+  'Subjects'=c(140,68,109),
+  'Cases'=c(30,18,40),
+  'Rate (per 1,000 pyrs)'=c(30.5,39.0,53.4),
+  'RR (95% CI)'=c('1','1.29 (0.72-2.32)','1.75 (1.09-2.81)'),
+  'P-value'=c('','','p=0.020 (trend)')
+) |> 
+  kable()
+```
+
+> **Interpretation:**
+
+## 1.4 Confounding by Current Age: Time Scale Comparison
+
+Consider the possible confounding effect of **current age** on the relationship between smoking and mortality.
+
+By examining the data (without further modelling), would you expect a Cox model controlling for current age to give different results to one controlling for time in study?
+
+Use `mutate()` to create age-based time variables (`ageentry` and `ageexit`), then fit a Cox model using `coxph()` with age as the time scale and compare to the time-in-study model from Part 1.2.
+
+```{r}
+trinidad |> 
+  group_by(smoke) |> 
+  summarise(
+    n=n(),
+    mean=mean(ageent,na.rm=TRUE),
+    sd=sd(ageent,na.rm=TRUE),
+    median=median(ageent,na.rm=TRUE)
+  )
+
+trinidad <- trinidad |> 
+  mutate(
+    time_years_age=as.numeric(timeout-timebth)/365.25,
+    age_entry=as.numeric(timein-timebth)/365.25 # the ageent variable
+  )
+
+coxph(Surv(ageent,time_years_age,death)~factor(smoke),data=trinidad) |>
+  tbl_regression(exponentiate=TRUE)
+```
+
+We see that in fact the mean age is very similar across the three groups and might not expect subtantially different results when controlling for current age. The results are very similar to those found in Question 2 (HRs of 1.28 and 1.77 versus 1.29 and 1.75), showing no confounding as expected
+
+> **Interpretation:**
+
+---
+
+# Part 2: PBC Dataset (`pbc1bas`)
+
+## 2.1 Load Data and Create Follow-up Time Variable
+
+Read in `pbc1bas.dta`. Here `time` defines the length of follow-up directly (no origin needed, as time in study is the time scale). Create a follow-up time variable in years.
+
+```{r}
+pbc1bas <- read_dta(here('data','PBC1BAS.DTA'))
+
+pbc1bas <- pbc1bas |> mutate(time_years = time / 365.25) # Listed as time
+```
+
+## 2.2 Cox Model: Treatment Effect Adjusting for Baseline Bilirubin
+
+Fit a Cox regression model to assess the relationship between treatment and mortality, adjusting for baseline bilirubin (`logb0`).
+
+```{r}
+coxph(Surv(time,d)~factor(treat)+logb0,data=pbc1bas) |> 
+  tbl_regression(exponentiate=TRUE)
+
+```
+
+## 2.3 Poisson Model: Treatment Effect Adjusting for Baseline Bilirubin
+
+Fit a Poisson model using `glm()` to assess the same relationship (treatment and mortality, adjusting for `logb0`).
+
+How do the results compare to those from the Cox model in Part 2.2?
+
+```{r}
+glm(d~factor(treat)+logb0+offset(log(time)),family=poisson(),data=pbc1bas) |> 
+  tbl_regression(exponentiate=TRUE)
+```
+
+> **Interpretation:**
+
+The results from the Cox model provide more evidence for an impact of treatment (HR: 0.65, 95% CI: 0.43-0.99, LRT p-value: <0.001) compared to the Poisson model (RR: 0.73, 95% CI: 0.43-0.99, Wald p-value:0.13). However, the Cox model adjusts for time in the study as well as baseline bilirubin whereas the Poisson model adjusts for baseline bilirubin only.
+
+## 2.4 Like-for-Like Comparison: Poisson with `survSplit()`
+
+In order to make a like-for-like comparison with the Cox model, use `survSplit()` to split the follow-up time into intervals, then fit a Poisson model using `glm()` with the Poisson family.
+
+What does this analysis indicate compared to the Cox model?
+
+```{r}
+pbc1bas_split <- survSplit(Surv(time,d)~ .,
+                           data=pbc1bas,
+                           cut=c(2,4,6),
+                           episode='period',
+                           start='tstart')
+
+nrow(pbc1bas_split)-nrow(pbc1bas) # 265
+
+pbc1bas_split <- pbc1bas_split |> 
+  mutate(duration=time-tstart)
+
+glm(d~factor(treat)+logb0+factor(period)+offset(log(duration)), 
+    family=poisson,data=pbc1bas_split) |> 
+  tbl_regression(exponentiate = TRUE)
+```
+
+> **Interpretation:**
+
+We see that the results of the two analyses are more similar (treat HR = 0.64 vs Cox 0.65) and that the rate of mortality is clearly increasing over time (period HRs increasing from 1.21 to 4.67).
+
+---
+
+# Part 3: Whitehall Dataset (`whitehal`)
+
+## 3.1 Load Data and Create Follow-up Time Variable
+
+Read in `whitehal.dta`. We are interested in CHD mortality. The key variables are `timein`, `timeout`, and `chd`.
+
+Create a follow-up time variable in years using `mutate()`.
+
+```{r}
+
+```
+
+## 3.2 Cox Model: Effect of Employment Grade on CHD Mortality
+
+Fit a Cox regression model to estimate the effect of `grade` (coded: 1 = high; 2 = low) using the follow-up time scale (as in Figure 4).
+
+```{r}
+
+```
+
+## 3.3 Check Confounding by Current Age
+
+Check whether current age confounds the relationship between grade and CHD mortality using both Cox regression and Poisson regression.
+
+```{r}
+
+```
+
+> **Interpretation:**
+
+---
+
+# Optional: Interaction Between Grade and Current Age
+
+Think about whether you should test for interaction between `grade` and current age.
+
+- How would you do this using a Poisson model?
+- What are the problems of assessing such an interaction using a Cox model?
+
+```{r}
+
+```
+
+> **Interpretation:**

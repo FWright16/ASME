@@ -1,0 +1,21 @@
+^COHORT STUDY OF OPTIC NERVE DISEASE^
+
+The dataset contains information on 1536 individuals living in an area
+of rural northern Nigeria endemic for onchocerciasis. These individuals 
+formed the placebo arm of a trial of ivermectin. All individuals were  
+screened for optic nerve disease (OND) at baseline. This dataset
+contains only individuals without OND at baseline. Individuals were
+re-examined at about 2 and 3 years post-baseline to identify incident 
+cases of optic nerve disease.
+
+The dataset ^ondrate.dta^ holds the following variables:
+
+^id^           Individual's unique identifier
+^disc2^        Outcome: 0=no OND, 1=OND
+^age^          Age group (years) 1=15-34, 2=35-44, 3=45-54, 4=55+
+^sex^          1=male, 2=female
+^mfpermg^      Microfilariae per mg: 0=none, 1=0.1-9.99, 2=10+
+^pyrs^         Duration of follow-up in years
+^start^        Date of entry into the study
+^end^          Date of exit from the study
+

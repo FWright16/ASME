@@ -1,0 +1,30 @@
+^THE EFFECT OF MARITAL BEREAVMENT ON MORTALITY^
+
+The data arose originally from a survey of the physical 
+and mental health, social networks and use of services of 
+a cohort of 75 year olds and over belonging to a general 
+practice.  An analysis of these data have already been published 
+^Jagger C and Sutton CJ, Statistics in Medicine, 10, 395-404^
+looking at survival over 7 years (to 1st January 1988). More 
+deaths have now accrued in this cohort and the death information 
+is complete up to 1st January 1991. Since some of the spouses 
+were not included in the original survey, a few spouses removed 
+from the area and are untraceable for death at that point.
+
+The file ^brv1^ contains the following variables:
+
+^id^           Subject identifier
+^couple^       Couple identifier 
+^sex^          Sex  1=M, 2=F
+^dob^          Date of birth (yrs)
+^doe^          Date of entry (yrs)
+^dosp^         Date of death of spouse, =2000 if spouse still alive
+                at end of study (yrs)
+^dod^          Date of exit(date of death if d=1, otherwise= 1991)
+                (yrs) 
+^y^            Follow-up time (years)
+^agein^        Age at entry
+^d^            1=Died, 0=Survived
+^disab^        Disability at entry: 0=None, 1=Mild, 2=Moderate, 3=Severe
+^health^       Perceived health status at entry: 0=Poor,1=Fair,2=Good
+^brv^          Ever bereaved indicator (1=yea, 0=no)

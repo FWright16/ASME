@@ -1,0 +1,18 @@
+^BCG in the prevention of tuberculosis^
+
+These data are taken from the meta analysis published by Colditz et al. (JAMA
+1994: 271; 698-702) and are based on Table 1, page 699.
+
+^trial^                   Trial number            
+^logrr^                   Log risk ratio
+^selogrr^                 Standard error of log risk ratio 
+^authors^                 Authors of trial
+^startyr^                 Year in which trial started
+^latitude^                Latitude of the area in which the trial took place
+^trialnam^                Name of trial (based on area)                
+^pop1^                    BCG vaccinated population
+^pop0^                    Unvaccinated population
+^cases1^                  BCG vaccinated cases
+^cases0^                  Unvaccinated cases
+
+

@@ -1,0 +1,14 @@
+^Diuretics and pre-eclampsia^
+
+These data are from the meta analysis published by Collins et al. (British
+Medical Journal, 290, 17-23). They examine the prevention of pre-eclampsia
+with diuretics.
+
+^trial^                  trial identity number
+^trialid^                name of first author of trial
+^nt^                     total treated patients
+^nc^                     total control patients
+^pet^                    number of treated patients with pre-eclampsia
+^pec^                    number of control patients with pre-eclampsia
+
+
