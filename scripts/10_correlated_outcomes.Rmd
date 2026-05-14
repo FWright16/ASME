@@ -1,0 +1,706 @@
+---
+title: "10: Analysis of Correlated Outcome Data"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+options(digits = 2, scipen = 9)
+```
+
+---
+
+## Overview
+
+This practical covers methods for analysing **correlated (clustered) outcome data**, where standard regression assumptions of independent observations are violated. We work through two datasets:
+
+- **Part 1 – Papua New Guinea pneumococcal vaccine trial** (`pngnew.dta`): repeated count/rate data per child → Poisson regression with random effects and robust SEs
+- **Part 2 – Household TB contacts** (`hhtb.dta`): binary outcome per contact, clustered by household → logistic regression, GEE, and random effects
+
+**Three approaches to clustering are compared throughout:**
+
+| Approach | What it does | When to use |
+|---|---|---|
+| Robust (sandwich) SEs | Inflates SEs to account for within-cluster correlation | Quick fix; large number of clusters |
+| GEE | Models population-average effect; uses working correlation structure | Population-level inference |
+| Random effects (mixed model) | Estimates subject-specific effect; explicitly models between-cluster variance | Subject-specific inference; want ICC |
+
+---
+
+## Setup
+
+```{r libraries}
+library(here)
+library(haven)
+library(tidyverse)
+library(gtsummary)
+library(survival)
+library(ggsurvfit)
+library(lme4)
+library(geepack)
+library(sandwich)
+library(lmtest)
+library(parameters)
+library(performance)
+library(broom.mixed)
+```
+
+---
+
+# Part 1: Papua New Guinea Pneumococcal Vaccine Trial
+
+### Dataset description
+
+```{r load-papua}
+papua <- read_dta(here("data", "pngnew.dta")) |>
+  mutate(across(where(is.labelled), as_factor))
+```
+
+Each row is one **episode** (or the final follow-up period) for a child. A child can appear multiple times.
+
+| Variable | Description |
+|---|---|
+| `id` | Child identifier (cluster variable) |
+| `any` | Outcome: 1 = period ended in a pneumonia episode, 0 = no episode |
+| `vacc` | 1 = placebo, 2 = pneumococcal vaccine |
+| `timein` | Date current follow-up period begins |
+| `timeout` | Date current follow-up period ends |
+| `dob` | Date of birth |
+| `sex` | 1 = male, 2 = female |
+| `anyprev` | 0 = no prior episodes, 1 = has prior episodes |
+
+---
+
+## Q1 – Explore the data structure
+
+We first clean the data (relabel factors, compute person-years), then look at a single child to understand the episode-based structure.
+
+```{r q1}
+papua <- papua |>
+  mutate(
+    sex  = factor(sex,  levels = c(1, 2), labels = c("male", "female")),
+    vacc = factor(vacc, levels = c(1, 2), labels = c("placebo", "vaccine")),
+    pyrs = as.numeric(timeout - timein) / 365.25
+  )
+
+papua |> filter(id == 2921)
+```
+
+> **What to notice:** Child 2921 has multiple rows. Each row covers one time interval. The `any` column tells you whether that interval ended in a pneumonia episode. The `pyrs` column gives the length of that interval in years.
+
+---
+
+## Q2 – Number of children and episodes per vaccine group
+
+```{r q2-children}
+papua |>
+  group_by(id) |>
+  summarise(
+    episodes = sum(any),
+    vacc     = max(as.numeric(vacc))
+  ) |>
+  mutate(episodes = as.character(episodes)) |>
+  tbl_summary(include = episodes, by = vacc)
+```
+
+> **What to notice:** The table summarises, for each child, the total number of pneumonia episodes. Groups 1 = placebo, 2 = vaccine.
+
+Now count total episodes per vaccine group across all records:
+
+```{r q2-totals}
+papua |>
+  group_by(vacc) |>
+  summarise(episodes = sum(any))
+```
+
+<details>
+<summary><strong>Solution / Key answers</strong></summary>
+
+- **1390 children** total are included in the dataset (719 placebo, 671 vaccine)
+- **467 children** experienced no episodes (225 placebo + 242 vaccine)
+- **Maximum episodes** per child = 11 (two children)
+- **Total episodes:** 1205 in placebo arm, 1038 in vaccine arm (2243 total)
+
+</details>
+
+---
+
+## Q3 – Not required in R
+
+*(The Stata equivalent involved data management steps that are handled automatically in R.)*
+
+---
+
+## Q4 – Incidence rates, ignoring clustering
+
+```{r q4-rates}
+pyears(Surv(pyrs, any) ~ vacc, data = papua, scale = 1) |>
+  summary(n = FALSE, rate = TRUE, ci.r = TRUE, scale = 100)
+
+mh_analysis(data = papua,exposure = 'vacc',outcome = 'any',time='pyrs',measure='irr')
+
+<details>
+<summary><strong>Solution / Key answers</strong></summary>
+
+```
+vacc     Events  Time   Event rate   CI (rate)
+placebo   1205   1217      99        94 - 105
+vaccine   1038   1160      90        84 -  95
+
+
+**Crude IRR ≈ 0.90** (95% CI: 0.83–0.98), p = 0.017
+
+The vaccine group had roughly 10% fewer pneumonia episodes per person-year. This ignores the fact that episodes within the same child are correlated.
+
+</details>
+
+---
+
+## Q5 – Poisson regression: standard vs robust standard errors
+
+### Part i) Ordinary Poisson regression (ignoring clustering)
+
+```{r q5-naive-poisson}
+pois_naive <- glm(any ~ vacc + offset(log(pyrs)),
+                  family = poisson,
+                  data = papua)
+
+pois_naive |>
+  tbl_regression(exponentiate = FALSE) |>
+  modify_column_unhide(column = std.error)
+```
+
+The 'naive' Poisson model that doesn't take into into within-child clustering the same results as MH analysis as expected (IRR: 0.90 (0.83-0.98), p-value: 0.017) and a standard error of the log rate ratio of 0.042
+
+**The standard error (SE) measures the typical sampling variability of an effect estimate and therefore describes how precisely that estimate reflects the true parameter under the assumed sampling model**
+
+### Part ii) Poisson regression with cluster-robust standard errors
+
+```{r q5-robust-poisson}
+parameters::model_parameters(
+  pois_naive,
+  vcov      = "vcovCL",
+  vcov_args = list(type = "HC1", cluster = papua$id),
+  exponentiate = TRUE
+)
+```
+Taking into account robust standard errors doesn't affect the Incidence Rate Ratio (effect estimate) but it does inflate the 
+
+### Part iii) Impact of accounting for clustering
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| Model | SE of log IRR | 95% CI (IRR) | p-value |
+|---|---|---|---|
+| Naive Poisson | 0.042 | 0.83–0.98 | 0.017 |
+| Robust SEs | 0.061 | 0.80–1.02 | 0.097 |
+
+Accounting for clustering **increases the standard error** from 0.042 to 0.061. The point estimate of the IRR is unchanged (~0.90), but the confidence interval widens and the p-value increases from 0.02 to 0.10. There is now only weak evidence against the null hypothesis of no vaccine effect.
+
+**Why does this happen?** Episodes within the same child are positively correlated — children who are susceptible tend to have repeated episodes. The naive model treats each episode as independent, underestimating variability and producing falsely narrow confidence intervals.
+
+</details>
+
+---
+
+## Q6 – Random effects model using Cox frailty
+
+A **frailty model** is a Cox proportional hazards model with a random effect (the "frailty") to account for between-child variability.
+
+```{r q6-frailty}
+mod_gamma <- coxph(
+  Surv(pyrs, any) ~ vacc + frailty(id, distribution = "gamma"),
+  data = papua
+)
+
+tbl_regression(mod_gamma, exponentiate = TRUE)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| | HR | 95% CI | p-value |
+|---|---|---|---|
+| vaccine (vs placebo) | 0.88 | 0.77, 1.00 | 0.046 |
+| frailty(id) | | | <0.001 |
+
+- The **hazard ratio** for vaccine is 0.88 — a 12% reduction in the rate of pneumonia.
+- The frailty term is highly significant (p < 0.001), confirming **substantial between-child variability** in susceptibility. Ignoring this clustering was incorrect.
+- Note: the random effect here is a Gamma frailty (standard for Poisson/time-to-event data with clustering).
+
+</details>
+
+---
+
+## Q7 – Random effects Poisson regression using `glmer`
+
+An alternative approach using a normal random effect on the log-rate scale.
+
+```{r q7-glmer, results='markup'}
+pois_re <- glmer(
+  any ~ vacc + offset(log(pyrs)) + (1 | id),
+  data   = papua,
+  family = "poisson"
+)
+
+summary(pois_re)
+```
+
+```{r q7-tidy}
+broom.mixed::tidy(pois_re,
+  conf.int    = TRUE,
+  exponentiate = TRUE,
+  effects     = "fixed"
+)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| Term | IRR | 95% CI | p-value |
+|---|---|---|---|
+| (Intercept) | 0.76 | 0.70, 0.84 | <0.001 |
+| vaccine | 0.89 | 0.78, 1.01 | 0.061 |
+
+**Vaccine efficacy = (1 − 0.89) × 100% = 11%** (95% CI: −1% to 22%)
+
+The point estimate is modest (~10%), but remember the outcome is *clinical pneumonia* (not confirmed pneumococcal disease), so the true vaccine effect on its actual target pathogen could be larger.
+
+**Note on random effect distribution:** In Poisson regression, random effects are typically modelled with a Gamma distribution (not normal), which produces the negative binomial distribution when integrated out. The `glmer` approach uses a normal random effect instead — both are reasonable approximations.
+
+</details>
+
+---
+
+## Q8 – Using age as the time axis
+
+Instead of time-in-study, we can use the child's age as the underlying time axis. This automatically adjusts for age effects.
+
+```{r q8-age-axis}
+mod_gamma_age <- coxph(
+  Surv(
+    time   = as.numeric(timein),
+    time2  = as.numeric(timeout),
+    origin = as.numeric(dob),
+    any
+  ) ~ vacc + frailty(id, distribution = "gamma"),
+  data = papua
+)
+
+tbl_regression(mod_gamma_age, exponentiate = TRUE)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| | HR | 95% CI | p-value |
+|---|---|---|---|
+| vaccine (vs placebo) | 0.91 | 0.83, 1.01 | 0.078 |
+| frailty(id) | | | <0.001 |
+
+Using age as the time axis gives a slightly attenuated estimate (HR = 0.91 vs 0.88). This is because using age as the timescale accounts for the strong age-dependence of pneumonia incidence.
+
+</details>
+
+---
+
+## Q9 – Adjusting for age and sex
+
+```{r q9-adjusted}
+papua <- papua |>
+  mutate(
+    age_years = as.numeric((timein - dob) / 365.25),
+    agegrp    = cut(age_years,
+                    breaks = c(0, 1, 2, 3, 4, Inf),
+                    labels = c("0-1yr", "1-2yr", "2-3yr", "3-4yr", ">=4yr"))
+  )
+
+# Continuous age model
+pois_re_cont <- glmer(
+  any ~ vacc + offset(log(pyrs)) + age_years + sex + (1 | id),
+  data   = papua,
+  family = "poisson"
+)
+
+# Categorical age model
+pois_re_cat <- glmer(
+  any ~ vacc + offset(log(pyrs)) + agegrp + sex + (1 | id),
+  data   = papua,
+  family = "poisson"
+)
+
+tbl_merge(
+  list(
+    tbl_regression(pois_re_cont, exponentiate = TRUE),
+    tbl_regression(pois_re_cat,  exponentiate = TRUE)
+  ),
+  tab_spanner = c("Continuous age", "Categorical age")
+)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| | Continuous age | | Categorical age | |
+|---|---|---|---|---|
+| | IRR | p | IRR | p |
+| vaccine | 0.90 | 0.073 | 0.91 | 0.10 |
+| age (per year) | 0.63 | <0.001 | — | — |
+| female (vs male) | 1.02 | 0.7 | 1.02 | 0.7 |
+
+- Adjusted IRR ≈ 0.90–0.91, vs unadjusted 0.89 — **minimal confounding** by age/sex, as expected in a randomised trial.
+- Age is a **strong predictor** of pneumonia (rate drops sharply with age).
+- Sex shows **no association** with pneumonia incidence.
+
+**Why minimal confounding?** This was a randomised trial, so vaccine allocation is independent of age and sex at baseline.
+
+</details>
+
+---
+
+# Part 2: Household Contacts of TB Cases
+
+### Dataset description
+
+```{r load-hhtb}
+hhtb <- read_dta(here("data", "HHTB.DTA")) |>
+  mutate(across(where(is.labelled), as_factor))
+```
+
+Each row is one **household contact** of a TB index case. Contacts in the same household share the same `id`.
+
+| Variable | Description |
+|---|---|
+| `id` | Household / index case identifier (cluster variable) |
+| `mantoux` | Outcome: tuberculin test result (0 = negative, 1 = positive) |
+| `cough` | Duration of cough in index case: 1 = <2 months, 2 = ≥2 months |
+| `hiv` | HIV status of index case: 1 = negative, 2 = positive |
+| `agegrp` | Age group of household contact |
+
+---
+
+## Q10 – Explore the TB dataset
+
+```{r q10-explore}
+glimpse(hhtb)
+```
+
+<details>
+<summary><strong>Solution</strong></summary>
+
+The dataset contains **307 observations** and **10 variables**. Each record is an individual household contact.
+
+</details>
+
+---
+
+## Q11 – Distribution of contacts per household by HIV status
+
+```{r q11-hiv-dist}
+hhtb |>
+  group_by(id, hiv) |>
+  count(mantoux) |>
+  filter(mantoux == 1) |>
+  mutate(hiv = as.factor(hiv)) |>
+  ggplot() +
+  geom_histogram(aes(n, fill = hiv), position = "dodge") +
+  scale_x_continuous(breaks = seq(1:10)) +
+  labs(x = "Number of Mantoux-positive contacts per household",
+       y = "Count",
+       fill = "HIV status\n(1=neg, 2=pos)",
+       title = "Distribution of TB-positive contacts by index case HIV status")
+```
+
+<details>
+<summary><strong>Alternative: Table version</strong></summary>
+
+```{r q11-table, eval=FALSE}
+hhtb |>
+  group_by(id) |>
+  count(hiv) |>
+  filter(!is.na(hiv)) |>
+  ungroup() |>
+  mutate(n = factor(n, sort(unique(n)), ordered = TRUE)) |>
+  tbl_summary(include = n, by = hiv)
+```
+
+</details>
+
+---
+
+## Q12 – Distribution of contacts by cough duration
+
+```{r q12-cough}
+hhtb |>
+  group_by(id) |>
+  count(cough) |>
+  filter(!is.na(cough)) |>
+  ungroup() |>
+  mutate(n = factor(n, sort(unique(n)), ordered = TRUE)) |>
+  tbl_summary(include = n, by = cough)
+```
+
+<details>
+<summary><strong>Solution</strong></summary>
+
+Only 58 households are shown because **12 index cases had missing values** for cough duration — they are excluded. Of the 58 shown: 32 had cough <2 months, 26 had cough ≥2 months.
+
+</details>
+
+---
+
+## Q13 – Odds ratio ignoring clustering
+
+```{r q13-unclustered}
+# Simple 2x2 table with Fisher's exact test
+table(hhtb$mantoux, hhtb$cough) |> fisher.test()
+
+# Logistic regression (same OR, allows easy extension)
+mod_unclustered <- glm(mantoux ~ cough, family = binomial, data = hhtb)
+parameters::model_parameters(mod_unclustered, exponentiate = TRUE)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+```
+OR = 1.78  (95% CI: 1.06, 3.03)  p = 0.030
+```
+
+Ignoring the clustering, there appears to be **evidence of an association** between long-duration cough (≥2 months) and Mantoux positivity. If unaware of clustering, we might conclude that index cases with prolonged cough are associated with higher rates of tuberculin conversion in their contacts.
+
+**However**, contacts within the same household are not independent — they share the same index case (same exposure intensity, household environment). Treating them as independent observations underestimates the standard errors.
+
+</details>
+
+---
+
+## Q14 – Robust standard errors adjusted for clustering
+
+```{r q14-robust}
+parameters::model_parameters(
+  mod_unclustered,
+  vcov      = "vcovCL",
+  vcov_args = list(type = "HC1", cluster = hhtb$id),
+  exponentiate = TRUE
+)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+```
+OR = 1.78  (95% CI: 0.90, 3.52)  p = 0.096
+```
+
+After accounting for clustering, the **point estimate is unchanged** (1.78) but the confidence interval widens to (0.90, 3.52) and p-value increases from 0.03 to 0.10. There is now only **weak evidence** of an association. The conclusion has changed: clustering was important and should not have been ignored.
+
+</details>
+
+---
+
+## Q15 – GEE with exchangeable correlation structure
+
+```{r q15-gee}
+library(geepack)
+
+dep_gee <- geeglm(
+  mantoux ~ cough,
+  data    = drop_na(hhtb, cough),  # geeglm does not accept missing values
+  id      = id,
+  family  = "binomial",
+  corstr  = "exchangeable"
+)
+
+parameters::model_parameters(dep_gee, exponentiate = TRUE)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+```
+OR = 1.88  (95% CI: 0.95, 3.71)  p = 0.071
+```
+
+The GEE estimate is slightly larger than the robust SE estimate (1.88 vs 1.78), with a similar SE. The GEE approach explicitly models the within-household correlation using an **exchangeable correlation structure** (all contacts within a household are equally correlated with each other). The conclusion is the same: weak evidence of an association after accounting for clustering.
+
+**Key distinction:** GEE gives a *population-average* OR — the effect of cough duration on Mantoux positivity in the population. Random effects gives a *subject-specific* (household-specific) OR.
+
+</details>
+
+---
+
+## Q16 – Random effects logistic regression
+
+```{r q16-re-default}
+# Default: Laplace approximation (nAGQ = 1)
+tb_re_laplace <- glmer(
+  mantoux ~ cough + (1 | id),
+  data   = hhtb,
+  family = "binomial"
+)
+
+tbl_laplace <- tbl_regression(tb_re_laplace, exponentiate = TRUE)
+
+# Adaptive Gaussian quadrature (nAGQ = 12 — Stata's default)
+tb_re_agq <- glmer(
+  mantoux ~ cough + (1 | id),
+  data   = hhtb,
+  family = "binomial",
+  nAGQ   = 12
+)
+
+tbl_agq <- tbl_regression(tb_re_agq, exponentiate = TRUE)
+
+# Compare both
+tbl_merge(
+  list(tbl_laplace, tbl_agq),
+  tab_spanner = c("Laplace (default)", "Adaptive Quadrature (nAGQ=12)")
+)
+```
+
+```{r q16-icc}
+# Check for between-household variation
+parameters::model_parameters(tb_re_agq, exponentiate = FALSE)
+performance::icc(tb_re_agq)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| | Laplace | Adaptive (nAGQ=12) |
+|---|---|---|
+| OR (cough ≥2m) | 2.15 (0.96, 4.80) | 2.19 (0.94, 5.08) |
+| p-value | 0.061 | 0.069 |
+
+- The two methods give nearly identical results — the **Laplace approximation is reliable** here.
+- The random effects OR (~2.19) is **larger than the GEE OR** (1.88), as expected: random effects models give subject-specific (conditional) estimates, which are always further from the null than population-average estimates.
+
+**ICC:**
+```
+Adjusted ICC: 0.247
+```
+The ICC of ~**25%** means that 25% of the total variation in Mantoux test results is attributable to **between-household differences**. This is moderate-to-high clustering and confirms that ignoring it was wrong.
+
+**Note on `nAGQ`:** Changing the number of adaptive Gaussian quadrature points changes how accurately the log-likelihood is approximated. For binary outcomes, always check sensitivity by comparing Laplace vs nAGQ=12. For Poisson regression, this problem does not arise.
+
+</details>
+
+---
+
+## Q17 – Adjusted random effects model (HIV + age)
+
+```{r q17-adjusted-re}
+hhtb$agegrp <- factor(hhtb$agegrp)
+
+tb_re_adj <- glmer(
+  mantoux ~ cough + hiv + agegrp + (1 | id),
+  data   = hhtb,
+  family = "binomial",
+  nAGQ   = 12
+)
+
+tbl_regression(tb_re_adj, exponentiate = TRUE)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+| | OR | 95% CI | p-value |
+|---|---|---|---|
+| cough ≥2 months | 1.85 | 0.79, 4.31 | 0.2 |
+| HIV positive index case | 0.29 | 0.12, 0.70 | 0.006 |
+| agegrp 2 (vs 1) | 1.45 | 0.69, 3.02 | 0.3 |
+| agegrp 3 (vs 1) | 4.57 | 2.11, 9.89 | <0.001 |
+
+After controlling for HIV status of the index case and age of the contact:
+- **Cough OR = 1.85** (reduced from unadjusted 2.19) — some confounding by HIV/age
+- **HIV-positive index cases** are associated with *lower* Mantoux positivity in contacts (OR=0.29), possibly because HIV+ TB cases have weaker immune responses and lower bacillary burden, leading to less transmission
+- **Older contacts** have markedly higher rates of Mantoux positivity (OR=4.57 for group 3), reflecting cumulative exposure to TB over time
+
+The reduction in the cough OR from 2.19 to 1.85 suggests that **HIV status and age confound the association** between cough duration and Mantoux positivity.
+
+</details>
+
+---
+
+## Q18 – Adjusted GEE model
+
+```{r q18-adjusted-gee}
+logit_gee_full <- geepack::geeglm(
+  mantoux ~ cough + hiv + agegrp,
+  data   = drop_na(hhtb, cough),
+  id     = id,
+  family = "binomial",
+  corstr = "exchangeable"
+)
+
+logit_gee_noage <- geepack::geeglm(
+  mantoux ~ cough + hiv,
+  data   = drop_na(hhtb, cough),
+  id     = id,
+  family = "binomial",
+  corstr = "exchangeable"
+)
+
+tbl_regression(logit_gee_full, exponentiate = TRUE)
+```
+
+```{r q18-wald-test}
+# Wald test for age (comparing model with vs without age)
+anova(logit_gee_full, logit_gee_noage)
+```
+
+<details>
+<summary><strong>Solution / Interpretation</strong></summary>
+
+**Adjusted GEE results:**
+
+| | OR | 95% CI | p-value |
+|---|---|---|---|
+| cough ≥2 months | 1.64 | 0.82, 3.30 | 0.2 |
+| HIV positive index case | 0.36 | 0.18, 0.74 | 0.005 |
+| agegrp 2 (vs 1) | 1.37 | 0.68, 2.76 | 0.4 |
+| agegrp 3 (vs 1) | 3.58 | 2.26, 5.67 | <0.001 |
+
+All ORs are **closer to 1** than the random effects estimates (cough: 1.64 vs 1.85; age group 3: 3.58 vs 4.57). This is expected: GEE gives population-average effects, which are always attenuated relative to subject-specific effects from random effects models.
+
+**Wald test for age:**
+- H₀: No association between age and Mantoux positivity, after adjusting for HIV and cough duration
+- H₁: There is an association
+- The test has **2 degrees of freedom** (testing two age-group ORs simultaneously = 1)
+- **Conclusion:** Strong evidence against the null — age is significantly associated with Mantoux positivity.
+
+</details>
+
+---
+
+# Key Points Summary
+
+> **1. Always account for clustering.**
+> Non-independent observations lead to underestimated SEs, too-narrow CIs, and falsely small p-values. The effect size estimate is unaffected, but inference changes substantially.
+
+> **2. Use cluster-level analysis when clusters are few.**
+> With <30 clusters, aggregate to the cluster level rather than using individual-level methods.
+
+> **3. Random effects models are preferred with ≥30 clusters.**
+> They model the between-cluster variance explicitly (via the ICC) and allow both individual- and cluster-level covariates. They give **subject-specific** estimates.
+
+> **4. Random effects logistic regression requires care.**
+> Always check sensitivity to the number of quadrature points (`nAGQ`). Compare Laplace vs nAGQ=12. This issue does **not** affect Poisson or normal random effects models.
+
+> **5. GEE gives population-average estimates.**
+> GEE ORs/IRRs are always closer to 1 than random effects estimates. GEE is a good fallback if random effects models fail to converge.
+
+> **6. Robust SEs are the last resort.**
+> If both random effects and GEE fail, robust (sandwich) SEs provide valid inference but are least efficient.
+
+> **7. The ICC quantifies within-cluster correlation.**
+> An ICC of 25% means 25% of the outcome variation is between clusters. Higher ICC → more important to account for clustering.

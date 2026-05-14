@@ -1,0 +1,203 @@
+---
+title: "Assessment"
+output: html_document
+---
+
+# Loading in Data and Packages
+
+First install all libraries needed
+
+```{r}
+library(haven)
+library(here)
+library(tidyverse)
+library(gtsummary)
+library(writexl)
+library(lshtmR)
+library(Epi)
+
+# Load datasets
+first <- read_dta(here('data', 'uganda.diarr.first.dta')) |>
+  mutate(across(where(haven::is.labelled), haven::as_factor))
+
+multiple <- read_dta(here('data', 'uganda.diarr.multiple.dta')) |>
+  mutate(across(where(haven::is.labelled), haven::as_factor))
+
+# Clean first dataset
+first_clean <- first |>
+  filter(!is.na(hookworm)) |>
+  mutate(
+    diarrhoea_num = as.numeric(diarrhoea) - 1,
+    fllwupyrs = as.numeric(timeout - timein) / 365.25
+  )
+
+# Clean multiple dataset
+multiple_clean <- multiple |>
+  filter(hookworm %in% c("negative", "positive")) |>
+  mutate(
+    diarrhoea_num = as.numeric(diarrhoea) - 1,
+    fllwupyrs = as.numeric(timeout - timein) / 365.25
+  )
+
+# Check
+table(first_clean$diarrhoea, first_clean$diarrhoea_num)
+table(multiple_clean$diarrhoea, multiple_clean$diarrhoea_num)
+```
+
+# Results
+
+## Cohort Description
+
+First I'll describe the cohort of participants
+
+```{r}
+# Check distributions for continuous variables
+first_clean |>
+  select(bwt, mage, total_episodes) |>
+  summary()
+
+table1 <- first_clean |>
+  select(sex, bwt, hivchild, immunisation, hookworm, mansonella, malaria,
+         location, meduc, hhsesgp, mparity, mage) |>
+  tbl_summary(
+    by = hookworm,
+    statistic = list(
+      bwt ~ "{mean} ({sd})",
+      mage ~ "{mean} ({sd})",
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    missing = "ifany"
+  ) |>
+  add_overall()
+
+table1
+
+table1 |>
+  as_tibble() |>
+  write_xlsx(here("outputs", "table1.xlsx"))
+```
+
+9 mothers are missing from the table as have unknown hookworm status, birthweight and maternal age are mean (SD) and total episodes are median and IQR
+
+Hookworm positive mothers are more rural (27% vs 15%)
+Lower education (62% none/primary vs 48%)
+Lower SES (fewer in categories 4-6)
+Higher mansonella (31% vs 14%) and malaria (13% vs 9%)
+"The median number of diarrhoea episodes per child was 2 (IQR 1–4) in both hookworm-negative and hookworm-positive groups, with means of 2.8 and 2.5 respectively."
+
+## Incidence Rate
+
+Need to calculate the overall incidence rate 
+
+```{r}
+# first_clean <- first_clean |> 
+#   mutate(
+#     diarrhoea_num=as.numeric(diarrhoea)-1,
+#     fllwupyrs=as.numeric(timeout-timein)/365.25
+#   ) # Or doexit 
+
+# Also filter for hookworm group
+total_events <- sum(multiple_clean$diarrhoea_num, na.rm = TRUE)
+total_pyears <- sum(multiple_clean$fllwupyrs, na.rm = TRUE)
+
+# Incidence rate per hookworm group
+strate(data = multiple_clean,event = 'diarrhoea_num',
+       time='fllwupyrs',per=1000)
+
+# sum(is.na(multiple_clean$hookworm)) # From the people with missing hookworm status
+```
+
+Looking at complete case analysis???????
+
+```{r}
+
+test <- first_clean |> 
+  filter(!is.na(meduc) & !is.na(mparity) & !is.na(location) & !is.na(mansonella) & !is.na(malaria))
+
+summary(is.na(test))
+
+```
+
+## Varying Over Time
+
+```{r}
+# min(multiple_clean$dob)
+# 17/04/2003
+# max(multiple_clean$dob)
+# 19/04/2006
+
+# Convert dates to decimal years
+multiple_clean <- multiple_clean |>
+  mutate(
+    timein_calyr = Epi::cal.yr(timein),
+    timeout_calyr = Epi::cal.yr(timeout),
+    dob_calyr = Epi::cal.yr(dob)
+  )
+
+# Create Lexis object
+uganda_lex <- Lexis(
+  entry = list(
+    age = timein_calyr - dob_calyr,
+    calendar = timein_calyr
+  ),
+  exit = list(
+    age = timeout_calyr - dob_calyr
+  ),
+  exit.status = factor(diarrhoea_num, labels = c("No", "Yes")),
+  data = multiple_clean
+)
+
+# Split by age bands in months
+uganda_lex_split <- splitLexis(
+  lex = uganda_lex,
+  breaks = seq(0, 5, by = 1/12),
+  time.scale = "age"
+)
+
+# Event indicator and age in months
+uganda_lex_split <- uganda_lex_split |>
+  mutate(
+    event_num = if_else(lex.Xst == "Yes", 1, 0),
+    age_months = floor(age * 12)
+  )
+
+# Verify
+table(uganda_lex_split$lex.Xst)
+
+# Rates by month
+strate(
+  data = uganda_lex_split,
+  strata = "age_months",
+  event = "event_num",
+  time = "lex.dur",
+  per = 1000
+)
+```
+
+```{r}
+
+rates_by_month <- uganda_lex_split |>
+  group_by(age_months) |>
+  summarise(
+    events = sum(event_num, na.rm = TRUE),
+    person_time = sum(lex.dur, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rate = events / person_time * 1000,
+    se_ln = ifelse(events > 0, 1 / sqrt(events), NA),
+    ci_lower = ifelse(events > 0, exp(log(rate) - 1.96 * se_ln), NA),
+    ci_upper = ifelse(events > 0, exp(log(rate) + 1.96 * se_ln), NA)
+  )
+
+# Plot
+ggplot(rates_by_month, aes(x = age_months, y = rate)) +
+  geom_line() +
+  geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.2) +
+  labs(
+    x = "Age (months)",
+    y = "Incidence rate per 1,000 child-months",
+    title = "Incidence rate of diarrhoea by age"
+  ) +
+  theme_minimal()
+```
