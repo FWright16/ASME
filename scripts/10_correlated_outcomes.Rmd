@@ -190,7 +190,7 @@ parameters::model_parameters(
   exponentiate = TRUE
 )
 ```
-Taking into account robust standard errors doesn't affect the Incidence Rate Ratio (effect estimate) but it does inflate the 
+Taking into account robust standard errors doesn't affect the Incidence Rate Ratio (effect estimate) but it does inflate the standard error from 0.042 to 0.061. 
 
 ### Part iii) Impact of accounting for clustering
 
@@ -281,7 +281,7 @@ The point estimate is modest (~10%), but remember the outcome is *clinical pneum
 
 ## Q8 – Using age as the time axis
 
-Instead of time-in-study, we can use the child's age as the underlying time axis. This automatically adjusts for age effects.
+Instead of time-in-study, we can use the child's age as the underlying time axis by changing the origin to date of birth. This automatically adjusts for age effects.
 
 ```{r q8-age-axis}
 mod_gamma_age <- coxph(
@@ -509,8 +509,6 @@ After accounting for clustering, the **point estimate is unchanged** (1.78) but 
 ## Q15 – GEE with exchangeable correlation structure
 
 ```{r q15-gee}
-library(geepack)
-
 dep_gee <- geeglm(
   mantoux ~ cough,
   data    = drop_na(hhtb, cough),  # geeglm does not accept missing values

@@ -15,8 +15,12 @@ library(gtsummary)
 library(writexl)
 library(lshtmR)
 library(Epi)
+library(lmtest)
+library(lme4)
 
-# Load datasets
+# sum(is.na(first$timein==first$dob))
+# Date of birth= timein
+
 first <- read_dta(here('data', 'uganda.diarr.first.dta')) |>
   mutate(across(where(haven::is.labelled), haven::as_factor))
 
@@ -33,14 +37,14 @@ first_clean <- first |>
 
 # Clean multiple dataset
 multiple_clean <- multiple |>
-  filter(hookworm %in% c("negative", "positive")) |>
+  filter(hookworm %in% c("negative", "positive")) |> # Removes the 7? unknowns
   mutate(
     diarrhoea_num = as.numeric(diarrhoea) - 1,
     fllwupyrs = as.numeric(timeout - timein) / 365.25
   )
 
 # Check
-table(first_clean$diarrhoea, first_clean$diarrhoea_num)
+# table(first_clean$diarrhoea, first_clean$diarrhoea_num)
 table(multiple_clean$diarrhoea, multiple_clean$diarrhoea_num)
 ```
 
@@ -51,24 +55,21 @@ table(multiple_clean$diarrhoea, multiple_clean$diarrhoea_num)
 First I'll describe the cohort of participants
 
 ```{r}
-# Check distributions for continuous variables
-first_clean |>
-  select(bwt, mage, total_episodes) |>
-  summary()
-
 table1 <- first_clean |>
-  select(sex, bwt, hivchild, immunisation, hookworm, mansonella, malaria,
-         location, meduc, hhsesgp, mparity, mage) |>
+  select(hookworm, meduc, hhsesgp, mparity, location, 
+         mansonella, malaria) |>
   tbl_summary(
     by = hookworm,
     statistic = list(
-      bwt ~ "{mean} ({sd})",
-      mage ~ "{mean} ({sd})",
+      hhsesgp ~ "{median} ({p25}, {p75})",
       all_categorical() ~ "{n} ({p}%)"
     ),
     missing = "ifany"
   ) |>
-  add_overall()
+  add_overall() |>
+  modify_spanning_header(
+    c("stat_1", "stat_2") ~ "**Hookworm status**"
+  )
 
 table1
 
@@ -85,16 +86,27 @@ Lower SES (fewer in categories 4-6)
 Higher mansonella (31% vs 14%) and malaria (13% vs 9%)
 "The median number of diarrhoea episodes per child was 2 (IQR 1–4) in both hookworm-negative and hookworm-positive groups, with means of 2.8 and 2.5 respectively."
 
+### Complete Case
+
+```{r}
+# Change depending on what variables are used
+complete_case <- multiple_clean |> 
+  filter(!is.na(meduc) & !is.na(mparity) & !is.na(location) & !is.na(mansonella) & !is.na(malaria) & !is.na(hhsesgp))
+
+summary(is.na(complete_case))
+
+```
+
 ## Incidence Rate
 
 Need to calculate the overall incidence rate 
 
 ```{r}
-# first_clean <- first_clean |> 
-#   mutate(
-#     diarrhoea_num=as.numeric(diarrhoea)-1,
-#     fllwupyrs=as.numeric(timeout-timein)/365.25
-#   ) # Or doexit 
+multiple_clean <- multiple_clean |>
+  mutate(
+    diarrhoea_num=as.numeric(diarrhoea)-1,
+    fllwupyrs=as.numeric(timeout-timein)/365.25
+  ) 
 
 # Also filter for hookworm group
 total_events <- sum(multiple_clean$diarrhoea_num, na.rm = TRUE)
@@ -104,21 +116,20 @@ total_pyears <- sum(multiple_clean$fllwupyrs, na.rm = TRUE)
 strate(data = multiple_clean,event = 'diarrhoea_num',
        time='fllwupyrs',per=1000)
 
-# sum(is.na(multiple_clean$hookworm)) # From the people with missing hookworm status
-```
+# Events Person-time Rate/1,000 CI lower CI upper
+#    6101      9513.7   641.2867 625.3953 657.5819
 
-Looking at complete case analysis???????
+# Incidence rate per hookworm group
+xxx
 
-```{r}
+unique(multiple_clean$hookworm)
 
-test <- first_clean |> 
-  filter(!is.na(meduc) & !is.na(mparity) & !is.na(location) & !is.na(mansonella) & !is.na(malaria))
-
-summary(is.na(test))
-
+sum(is.na(multiple_clean$hookworm)) # Should be zero
 ```
 
 ## Varying Over Time
+
+### By age band
 
 ```{r}
 # min(multiple_clean$dob)
@@ -126,7 +137,6 @@ summary(is.na(test))
 # max(multiple_clean$dob)
 # 19/04/2006
 
-# Convert dates to decimal years
 multiple_clean <- multiple_clean |>
   mutate(
     timein_calyr = Epi::cal.yr(timein),
@@ -134,50 +144,45 @@ multiple_clean <- multiple_clean |>
     dob_calyr = Epi::cal.yr(dob)
   )
 
-# Create Lexis object
-uganda_lex <- Lexis(
-  entry = list(
-    age = timein_calyr - dob_calyr,
-    calendar = timein_calyr
-  ),
-  exit = list(
-    age = timeout_calyr - dob_calyr
-  ),
-  exit.status = factor(diarrhoea_num, labels = c("No", "Yes")),
-  data = multiple_clean
-)
+# Creates Lexis object
+uganda_lex <- Lexis(entry=list(
+  age=timein_calyr-dob_calyr,
+  calendar=timein_calyr
+),
+exit=list(
+  age=timeout_calyr-dob_calyr
+),
+exit.status=factor(diarrhoea_num,labels=c('No','Yes')),
+data=multiple_clean)
 
-# Split by age bands in months
-uganda_lex_split <- splitLexis(
-  lex = uganda_lex,
-  breaks = seq(0, 5, by = 1/12),
-  time.scale = "age"
-)
+#Split by 3 months
+uganda_lex_split <- splitLexis(uganda_lex, breaks=seq(0,5,by=3/12),time.scale='age')
 
-# Event indicator and age in months
+# Event indicator and ageband
 uganda_lex_split <- uganda_lex_split |>
   mutate(
-    event_num = if_else(lex.Xst == "Yes", 1, 0),
-    age_months = floor(age * 12)
-  )
+    event_num = if_else(lex.Xst == "Yes", 1, 0))
 
-# Verify
+uganda_lex_split$ageband <- timeBand(uganda_lex_split,'age','left')
+
+#Verify totals
 table(uganda_lex_split$lex.Xst)
 
-# Rates by month
+#rates by month
 strate(
   data = uganda_lex_split,
-  strata = "age_months",
+  strata = "ageband",
   event = "event_num",
   time = "lex.dur",
   per = 1000
 )
 ```
 
-```{r}
+Visualising how the rates vary by age band 
 
-rates_by_month <- uganda_lex_split |>
-  group_by(age_months) |>
+```{r}
+rates_by_ageband <- uganda_lex_split |>
+  group_by(ageband) |>
   summarise(
     events = sum(event_num, na.rm = TRUE),
     person_time = sum(lex.dur, na.rm = TRUE),
@@ -190,17 +195,274 @@ rates_by_month <- uganda_lex_split |>
     ci_upper = ifelse(events > 0, exp(log(rate) + 1.96 * se_ln), NA)
   )
 
-# Plot
-ggplot(rates_by_month, aes(x = age_months, y = rate)) +
-  geom_line() +
-  geom_ribbon(aes(ymin = ci_lower, ymax = ci_upper), alpha = 0.2) +
+ggplot(rates_by_ageband, aes(x = ageband, y = rate)) +
+  geom_point() +
+  geom_line(group = 1) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.2) +
   labs(
-    x = "Age (months)",
-    y = "Incidence rate per 1,000 child-months",
+    x = "Age band (years)",
+    y = "Incidence rate per 1,000 person-years",
     title = "Incidence rate of diarrhoea by age"
   ) +
   theme_minimal()
 ```
+
+The results show that the incidence rate of diarrhoea is highest in the first year from birth, with a peak rate of 1754.85 per 1,000 person-years, and then decreases with age, reaching around 150 per 1,000 person-years by age 5. 
+
+The confidence intervals are wide in the early age bands due to fewer events and person-time, but the overall trend is clear. (Incorrect?)
+
+I don't add this into the model as neither age of child, year, or season is associated with the exposure (hookworm status) and so cannot be a confounder.
+
+### By Calendar period
+
+```{r}
+
+uganda_lex_split_cal <- splitLexis(uganda_lex_split, breaks=seq(2003,2012, by=0.5), time.scale='calendar')
+
+uganda_lex_split_cal <- uganda_lex_split_cal |> 
+  mutate(event_num=if_else(lex.Xst=='Yes',1,0))
+
+uganda_lex_split_cal$ageband <-timeBand(uganda_lex_split_cal,'age','left')
+
+uganda_lex_split_cal$calband <-timeBand(uganda_lex_split_cal,'calendar','left')
+
+table(uganda_lex_split_cal$lex.Xst)
+
+strate(data=uganda_lex_split_cal, strata='calband',
+       event='event_num', time='lex.dur',per=1000)
+
+rates_by_calband <- uganda_lex_split_cal |>
+  group_by(calband) |>
+  summarise(
+    events = sum(event_num, na.rm = TRUE),
+    person_time = sum(lex.dur, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rate = events / person_time * 1000,
+    se_ln = ifelse(events > 0, 1 / sqrt(events), NA),
+    ci_lower = ifelse(events > 0, exp(log(rate) - 1.96 * se_ln), NA),
+    ci_upper = ifelse(events > 0, exp(log(rate) + 1.96 * se_ln), NA)
+  )
+
+ggplot(rates_by_calband, aes(x = calband, y = rate)) +
+  geom_point() +
+  geom_line(group = 1) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.2) +
+  labs(
+    x = "Calendar Year",
+    y = "Incidence rate per 1,000 person-years",
+    title = "Incidence rate of diarrhoea by calendar time"
+  ) +
+  theme_minimal()
+
+```
+
+The results show that there is a clear increase in the incidence of disease over the first few years of the study, with rates peaking around 2005 at 1405 per 1,000 person-years. After this peak, there is a noticeable decline in incidence rates, dropping to around 500 per 1,000 person-years by 2010. The confidence intervals are wider in the early and late years due to fewer events and person-time, but the overall trend of increasing incidence followed by a decline is evident.
+
+### By Season
+
+Q1 refers to Jan, Feb and Mar and etc
+
+```{r}
+uganda_lex_season <- uganda_lex_split_cal |>
+  mutate(
+    entry_month=month(timein),
+    season_band=case_when(
+      entry_month %in% c(1,2,3) ~'Q1',
+      entry_month %in% c(4,5,6) ~'Q2',
+      entry_month %in% c(7,8,9) ~'Q3',
+      entry_month %in% c(10,11,12) ~'Q4'))
+
+table(uganda_lex_season$season_band)
+
+strate(
+  data = uganda_lex_season, 
+  strata = "season_band",
+  event = "event_num", 
+  time = "lex.dur", 
+  per = 1000
+)
+```
+Season doesn't seem to have a clear effect on the incidence of diarrhoea, with rates ranging from 618 to 662 per 1,000 person-years across the four seasons. The confidence intervals for the rates in each season overlap substantially, suggesting no significant differences in incidence rates between seasons.
+
+## Effect of hookworm on diarrhoea incidence
+
+This follows a model development from crude model, stratifying by each confounder to investigate whether each pre-specified confounder impacts the IRR estimate, and then a multivariable model adjusting for all confounders. A random intercept was included for each child to account for the fact that repeated observations within the same child are correlated.
+
+The multiple events dataset contains multiple observations per child, violating the independence assumption of standard Poisson regression. To account for within-child correlation in diarrhoea episodes, a random effects Poisson model with gamma-distributed random effects was fitted, clustering by child identifier (bidno). This approach was preferred over GEE for two reasons. First, for Poisson regression with gamma-distributed random effects, the combination of Poisson and gamma distributions produces a negative binomial distribution with an exact likelihood, avoiding the numerical approximation problems that affect random effects logistic regression. Second, Session 10 notes that for rates in a closed cohort — as is the case here, where children are enrolled at birth and followed to age 5 with no new entrants — the population average and cluster-specific estimates are equivalent, meaning the cluster-specific estimates from the random effects model can be interpreted at the population level. GEE with an exchangeable correlation structure was the initially preferred approach given the population-level research question, but was computationally infeasible in this dataset.
+
+### Crude model
+
+```{r}
+crude_model <- glmer.nb(
+  diarrhoea_num ~ hookworm + offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean,
+)
+
+summary(crude_model)
+
+exp(fixef(crude_model)["hookwormpositive"])
+
+exp(confint(crude_model, parm = "hookwormpositive", method = "profile"))
+
+null_model <- glmer.nb(
+  diarrhoea_num ~ 1+offset(log(fllwupyrs)) + (1|bidno),
+  data = multiple_clean,
+)
+
+lmtest::lrtest(null_model,crude_model)
+
+```
+
+Crude rate ratio of 0.89 (95% CI: 0.82 to 0.97, LRT p-value: < 0.005) suggests a potential protective effect of maternal hookworm infection against diarrhoea in children, but the confidence interval is close to the null value of 1.
+
+### Stratifying for each confounder
+
+**Maternal Sociodemographics**
+
+```{r}
+socio_model <- glmer.nb(
+  diarrhoea_num ~ hookworm +meduc+hhsesgp+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean,
+)
+
+exp(fixef(socio_model)["hookwormpositive"])
+```
+Rate ratio of 0.86
+
+**Maternal Parity at Enrollment**
+
+```{r}
+parity_model <- glmer.nb(
+  diarrhoea_num ~ hookworm +mparity+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean
+)
+
+exp(fixef(parity_model)["hookwormpositive"])
+```
+
+Rate ratio of 0.89
+
+**Household Location**
+
+```{r}
+location_model <- glmer.nb(
+  diarrhoea_num ~ hookworm +location+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean
+)
+
+exp(fixef(location_model)["hookwormpositive"])
+```
+Rate Ratio of 0.91
+
+**Other Maternal Infections**
+
+```{r}
+infection_model <- glmer.nb(
+  diarrhoea_num ~ hookworm +malaria+mansonella+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean
+)
+
+exp(fixef(infection_model)["hookwormpositive"])
+```
+Rate ratio of 0.92
+
+Per the pre-specified causal graph, I will include the entire minimal adjustment set in the multivariable model.
+
+### Full multivariable model
+
+```{r}
+full_model <- glmer.nb(
+  diarrhoea_num ~ hookworm +malaria+mansonella+mparity+location+meduc+hhsesgp+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean,
+  control=glmerControl(optimizer="bobyqa", optCtrl=list(maxfun=1e5))
+)
+
+summary(full_model)
+
+exp(fixef(full_model)["hookwormpositive"])
+
+exp(confint(full_model, parm = "hookwormpositive", method = "profile"))
+
+full_null_model <- glmer.nb(
+  diarrhoea_num ~ malaria+mansonella+mparity+location+meduc+hhsesgp+ offset(log(fllwupyrs)) + (1|bidno),
+  data   = multiple_clean,
+  control=glmerControl(optimizer="bobyqa", optCtrl=list(maxfun=1e5))
+)
+
+lmtest::lrtest(full_null_model,full_model)
+```
+
+The fully adjusted model gave a rate ratio of 0.91 (95% CI: 0.84-1.00, LRT p-value: < 0.05) . Very mild positive confounding. The potential protective effect is more questionable now.
+
+## Previous episodes
+
+Was there any evidence that the incidence of diarrhoea either increased or decreased if children had experienced a previous episode?
+
+```{r check_distribution}
+table(multiple_clean$nprevdiar)
+summary(multiple_clean$nprevdiar)
+hist(multiple_clean$nprevdiar)
+```
+
+Then categorise nprevidar into 
+
+```{r}
+multiple_clean<-multiple_clean |> 
+  mutate(
+    nprevdiargp=case_when(
+      nprevdiar==0~'0',
+      nprevdiar==1~'1',
+      nprevdiar==2~'2',
+      nprevdiar==3~'3',
+      nprevdiar==4~'4',
+      nprevdiar==5~'5',
+      nprevdiar>=6~'6+',
+    ),
+    nprevdiargp=factor(nprevdiargp, levels=c('0','1','2','3','4','5','6+'))
+  )
+```
+
+Get the crude rates by previous episode group
+
+```{r}
+strate(
+  data=multiple_clean,
+  strata='nprevdiargp',
+  event='diarrhoea_num',
+  time='fllwupyrs',
+  per=1000
+)
+```
+
+No clear trend
+
+Do need to adjust for age - as age increases number of previous episodes will increase 
+
+```{r}
+q4_crude <- glmer.nb(
+  diarrhoea_num ~ nprevdiargp +
+    offset(log(lex.dur))+(1|bidno),
+  data = uganda_lex_split,
+)
+
+parameters::model_parameters(q4_crude, exponentiate = TRUE)
+
+q4_age_adjusted <- glm(
+  diarrhoea_num ~ nprevdiargp + ageband +
+    offset(log(lex.dur)),
+  data = uganda_lex_split,
+  family = poisson
+)
+
+parameters::model_parameters(q4_age_adjusted, exponentiate = TRUE)
+```
+
+
+
+
+
 
 
 

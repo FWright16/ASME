@@ -1,0 +1,539 @@
+---
+title: "Session 12: Multiple Imputation Using Chained Equations"
+output: html_document
+---
+
+# Overview
+
+This practical introduces **multiple imputation using chained equations (MICE)** in R. The
+objectives are to:
+
+- Carry out a straightforward multiple imputation analysis and a complete case analysis
+- Understand the assumptions of each approach and assess their plausibility
+- *(Optional)* Include categorical variables with > 2 categories in the imputation model
+- *(Optional)* Add auxiliary variables to improve the imputation model
+
+---
+
+# 1.1 Introductory Group Exercise
+
+## Context
+
+We are assessing socioeconomic inequalities in cancer survival in a cohort of women diagnosed with breast cancer in England in 2010, followed up until 2025. The research question is whether inequalities vary by tumour stage at diagnosis.
+
+**Available data:**
+
+| Variable | Description |
+|---|---|
+| Age at diagnosis | Continuous, 18–99 |
+| Socioeconomic deprivation | Categorical 1 (least deprived) to 5 (most deprived) |
+| Follow-up time since diagnosis | Continuous |
+| Vital status | Dead or alive |
+| Surgical treatment | Yes / No |
+| Chemotherapy | Yes / No |
+| Severe comorbidities | Yes / No |
+| Tumour stage | 1 = localised, 2 = nearby spread, 3 = regional spread, 4 = distant metastases |
+
+Missing information affects surgery, chemotherapy, comorbidity, and tumour stage.
+
+## Exercise
+
+For each patient below, assign probabilities to each tumour stage (must sum to 1). Use clinical knowledge — stage strongly influences prognosis and treatment decisions.
+
+| Age | Deprivation | Follow-up | Vital status | Surgery | Chemo | Comorbidity | Stage 1 | Stage 2 | Stage 3 | Stage 4 |
+|-----|-------------|-----------|--------------|---------|-------|-------------|---------|---------|---------|---------|
+| 80 | 3 | 5 months | dead | yes | yes | yes | ? | ? | ? | ? |
+| 70 | 3 | 6 years | alive | yes | ? | ? | ? | ? | ? | ? |
+| 70 | 4 | 8 years | alive | no | no | no | ? | ? | ? | ? |
+| 40 | 5 | 11 years | dead | ? | ? | ? | ? | ? | ? | ? |
+| 35 | 5 | 6 months | dead | no | ? | ? | ? | ? | ? | ? |
+
+> **Tip:** Probabilities across the 4 stages must sum to 1 for each patient. Think about what clinical features (short follow-up and death, no surgery, age, deprivation) tell you about likely stage.
+
+## Solution
+
+The exercise illustrates what MI approaches aim to achieve — combining available data with prior knowledge to impute missing values as probability distributions.
+
+Probabilities obtained from an imputation model:
+
+| Age | Deprivation | Follow-up | Vital status | Surgery | Chemo | Comorbidity | Stage 1 | Stage 2 | Stage 3 | Stage 4 |
+|-----|-------------|-----------|--------------|---------|-------|-------------|---------|---------|---------|---------|
+| 80 | 3 | 5 months | dead | yes | yes | yes | 0.1 | 0.1 | 0.4 | 0.4 |
+| 70 | 3 | 6 years | alive | yes | ? | ? | 0.1 | 0.5 | 0.3 | 0.1 |
+| 70 | 4 | 8 years | alive | no | no | no | 0.7 | 0.3 | 0.0 | 0.0 |
+| 40 | 5 | 11 years | dead | ? | ? | ? | 0.3 | 0.3 | 0.3 | 0.1 |
+| 35 | 5 | 6 months | dead | no | ? | ? | 0.01 | 0.01 | 0.01 | 1.0 |
+
+**Key observations:**
+
+- Patient 1 (80, died at 5 months, received chemo + surgery): Advanced stage likely — chemo
+  and surgery point to higher-stage disease and the rapid death is consistent with stage 3–4.
+- Patient 3 (70, alive at 8 years, no surgery): Long survival with no surgery strongly suggests
+  stage 1–2 (localised disease is sometimes managed without surgery or had other treatment).
+- Patient 5 (35, died at 6 months, no surgery): Extremely poor prognosis; almost certainly
+  stage 4.
+
+This could be extended by eliciting probabilities from multiple experts to formally quantify uncertainty in the imputed values.
+
+---
+
+# 1.2 The NCDS Data
+
+The **National Childhood Development Study (NCDS)** is a longitudinal cohort following all people born in Great Britain in a single week in 1958. It investigates factors affecting human development across the lifespan.
+
+For this practical we examine how **early-life factors affect educational achievement at age 23**.
+
+## Load and prepare the data
+
+```{r setup, message=FALSE, warning=FALSE}
+library(haven)
+library(dplyr)
+library(mice)
+library(here)
+library(gtsummary)
+```
+
+```{r load-data}
+ncds_raw <- read_dta(here("data","NCDS_melbourne.dta"))
+
+# Convert to data frame; make categorical variables factors
+# Note: mice has a bug with very small numbers, so invbwt is scaled up 100x
+ncds <- ncds_raw |>
+  as.data.frame() |>
+  mutate(
+    care   = factor(care),
+    soch7  = factor(soch7),
+    noqual2 = factor(noqual2)
+  ) |>
+  mutate(invbwt = 100 * invbwt)
+```
+
+## Variable descriptions
+
+| Variable | Description |
+|---|---|
+| `chrtid` | Unique child identifier |
+| `care` | In care before age 7 (0 = no; 1 = yes) |
+| `soch7` | In social housing before age 7 (0 = no; 1 = yes) |
+| `invbwt` | Reciprocal birth weight (oz), scaled ×100 |
+| `mo_age` | Mother's age at birth, centred around 28 |
+| `bsag` | Behavioural score at age 7 (0–70; higher = more problems) |
+| `fammove` | Number of family moves since birth |
+| `noqual2` | No qualifications at age 23 (0 = at least one; 1 = none) |
+
+---
+
+# 1.3 Model of Interest
+
+## The model
+
+We fit a logistic regression for the probability of having **no qualifications at age 23**:
+
+$$\text{logit}\{Pr(\text{no qualifications at 23})\} = \alpha + \beta_1 \text{care} + \beta_2 \text{soch7} + \beta_3 \text{invbwt} + \beta_4 \text{mo\_age}$$
+
+## Complete case analysis
+
+R automatically drops any record with a missing value on any model variable — this is a
+**complete records analysis**.
+
+```{r complete-case}
+# str(ncds)
+model <- glm(
+  noqual2 ~ care + soch7 + invbwt + mo_age,
+  data   = ncds,
+  family = binomial(link = "logit")
+)
+
+summary(model)
+```
+
+## Questions
+
+**1. How many observations are in the dataset?**
+
+```{r n-total}
+nrow(ncds)
+```
+
+> **Answer:** 17,631 observations.
+
+---
+
+**2. How many observations are used in the complete case analysis?**
+
+```{r n-complete}
+nobs(model)
+```
+
+> **Answer:** 10,279 observations.
+
+---
+
+**3. What percentage of records are incomplete?**
+
+```{r pct-incomplete}
+round((1 - nobs(model) / nrow(ncds)) * 100, 1)
+```
+
+> **Answer:** 41.7% of records are incomplete.
+
+---
+
+**4. Under what assumption is a complete records analysis valid? Is it plausible?**
+
+**Answer:** A complete records analysis is valid under the assumption that **the probability of a complete record is not associated with the outcome (qualification status), given the covariates in the model** — i.e., Missing Completely at Random (MCAR), or more precisely that missingness depends only on fully observed covariates (MAR, conditional on covariates).
+
+This *might* be partially plausible, since `noqual2` is measured at age 23 and some dropout could be unrelated to education. However, it is equally plausible that people with qualifications are more likely to move away from home (and thus drop out), making the missingness related to the outcome even after conditioning on covariates.
+
+---
+
+**5. Investigate the missingness assumption using observed data.**
+
+Create an indicator `R` for whether a record is complete on all model variables, then regress
+`R` on all model covariates.
+
+```{r missingness-indicator}
+ncds <- ncds |>
+  mutate(R = as.integer(
+    !is.na(care) & !is.na(soch7) & !is.na(invbwt) & !is.na(mo_age) & !is.na(noqual2)
+  ))
+
+model_miss <- glm(
+  R ~ care + soch7 + invbwt + mo_age,
+  data   = ncds,
+  family = binomial(link = "logit")
+)
+
+summary(model_miss)
+```
+
+**Answer:** There is evidence that missingness is associated with `care1` and `mo_age`,suggesting the complete records analysis may be biased. A sensitivity analysis using multiple imputation is warranted.
+
+**Own Words** `care1` and `mo_age` are associated with missingness, so MCAR (missingess is completely random) does not hold. However, we cannot rule out MAR (missingness depends on observed data) or MNAR (missingness depends on unobserved data) based on this analysis alone.
+
+---
+
+**6. Can we determine the missingness mechanism from the data?**
+
+**Answer:** No. We have found evidence against **MCAR** (missingness is associated with other observed variables). However, we *cannot* distinguish between **MAR** (missingness depends only on observed data) and **MNAR** (missingness depends on the unobserved values themselves) from the observed data alone.
+
+---
+
+# 1.4 Multiple Imputation: Simple Imputation Model
+
+We use the `mice` package (**M**ultivariate **I**mputation by **C**hained **E**quations) —
+the R equivalent of Stata's `mi impute chained`.
+
+## Specify imputation methods
+
+| Variable | Type | Method |
+|---|---|---|
+| `care` | Binary | `logreg` (logistic regression) |
+| `soch7` | Binary | `logreg` |
+| `noqual2` | Binary | `logreg` |
+| `invbwt` | Continuous | `norm` (normal linear regression) |
+| `mo_age` | Continuous | `norm` |
+
+## Dry run (no imputations yet)
+
+```{r mi-dryrun}
+library(mice)
+
+vars <- c("care", "soch7", "invbwt", "mo_age", "noqual2")
+
+meth <- make.method(ncds)
+meth[] <- ""
+meth[c("care", "soch7", "noqual2")] <- "logreg"
+meth[c("invbwt", "mo_age")]         <- "norm"
+
+# maxit = 0: dry run only — check setup without running imputations
+imp0 <- mice(ncds[, vars], method = meth[vars], m = 15, maxit = 0, seed = 1389)
+imp0
+```
+
+Use `?mice` if any arguments are unclear. Key arguments:
+
+- `method`: imputation model for each variable
+- `m = 15`: number of imputed datasets to generate
+- `maxit = 0`: dry run (0 iterations); set to 10 to actually impute
+- `seed = 1389`: random seed for reproducibility
+
+## Run the imputations
+
+```{r mi-run, cache=TRUE}
+imp <- mice(ncds[, vars], method = meth[vars], m = 15, maxit = 10, seed = 1389)
+```
+
+```{r mi-save}
+saveRDS(imp, "imp.rds")
+```
+
+## Inspect the imputed data
+
+The `complete()` function with `"long"` stacks all imputed datasets. The `.imp` column
+indicates which imputed dataset each row belongs to (0 = original data).
+
+```{r mi-inspect}
+# How many rows in each imputed dataset?
+table(complete(imp, "long")$.imp)
+
+# How many incomplete records in the original data (across our 5 variables)?
+sum(is.na(ncds$care) | is.na(ncds$soch7) | is.na(ncds$invbwt) |
+    is.na(ncds$noqual2) | is.na(ncds$mo_age))
+
+# After imputation, first dataset should have no missing values
+sum(is.na(complete(imp, 1)$care) | is.na(complete(imp, 1)$noqual2))
+```
+
+## Analyse imputed datasets and pool results
+
+Rubin's rules are applied by `pool()` to combine estimates across the 15 imputed datasets.
+
+```{r mi-analyse}
+fit <- with(imp, glm(noqual2 ~ care + soch7 + invbwt + mo_age, family = binomial))
+pool(fit) |> summary()
+```
+
+## Questions
+
+**1. Record the MI coefficients in Table 2 (column: Multiple Imputation 1).**
+
+**2. Compare complete case and MI estimates — what do you notice?**
+
+> **Answer:** The results from complete records and MI analysis are very similar (see Table 2
+> below). This is reassuring — it suggests the complete records analysis was not badly biased in
+> this instance. If the two analyses had diverged substantially, it would indicate that the
+> missing data mechanism was causing bias in the complete records analysis.
+
+## Table 2: Complete case vs. multiple imputation results (log-odds scale)
+
+| Variable | Complete case (SE) | MI 1 (SE) | MI 2: `mo_age` categorical (SE) | MI 3: + auxiliary vars (SE) |
+|---|---|---|---|---|
+| care | 1.09 (0.16) | 1.07 (0.14) | 1.11 (0.14) | 1.04 (0.15) |
+| soch7 | 0.95 (0.05) | 0.95 (0.05) | 0.94 (0.04) | 0.94 (0.04) |
+| invbwt | 123.9 (14.2) | 1.18 (0.15) | 1.21 (0.13) | 1.17 (0.15) |
+| mo_age | −0.006 (0.004) | −0.006 (0.003) | — | — |
+| mo_age_cat 1 | — | — | ref | ref |
+| mo_age_cat 2 | — | — | −0.22 (0.06) | −0.23 (0.07) |
+| mo_age_cat 3 | — | — | −0.33 (0.07) | −0.35 (0.07) |
+| mo_age_cat 4 | — | — | −0.15 (0.07) | −0.16 (0.08) |
+| mo_age_cat 5 | — | — | −0.20 (0.08) | −0.19 (0.10) |
+| Constant | −2.51 (0.129) | −2.45 (0.13) | −2.26 (0.13) | −2.19 (0.14) |
+
+---
+
+# Optional: 1.5 Non-linear Relationships
+
+The model above treats `mo_age` as continuous, which assumes a **linear** relationship between
+mother's age and the child's qualifications. We can relax this by treating `mo_age` as a
+**categorical variable** (`mo_age_cat`).
+
+For a categorical variable with > 2 ordered levels we use **ordered logistic regression**
+(`polr`) rather than `logreg`.
+
+## Set up data and imputation model
+
+```{r mi2-setup}
+ncds2 <- ncds |>
+  mutate(
+    care       = factor(care),
+    soch7      = factor(soch7),
+    noqual2    = factor(noqual2),
+    mo_age_cat = factor(mo_age_cat, ordered = TRUE)
+  )
+
+meth2 <- make.method(ncds2)
+meth2[c("care", "soch7", "noqual2")] <- "logreg"
+meth2["invbwt"]                       <- "norm"
+meth2["mo_age_cat"]                   <- "polr"
+
+vars2 <- c("care", "soch7", "invbwt", "mo_age_cat", "noqual2")
+```
+
+## Run imputations
+
+```{r mi2-run, cache=TRUE}
+imp2 <- mice(ncds2[, vars2], method = meth2[vars2], m = 15, maxit = 5, seed = 1389)
+```
+
+## Analyse and pool
+
+```{r mi2-analyse}
+fit2 <- with(
+  imp2,
+  glm(
+    noqual2 ~ care + soch7 + invbwt +
+      relevel(factor(mo_age_cat, ordered = FALSE), ref = "1"),
+    family = binomial
+  )
+)
+summary(pool(fit2))
+```
+
+We can also change the reference group to the largest category (group 3):
+
+```{r mi2-reref}
+fit2.2 <- with(
+  imp2,
+  glm(
+    noqual2 ~ care + soch7 + invbwt + relevel(factor(mo_age_cat), ref = "3"),
+    family = binomial
+  )
+)
+pool(fit2.2) |> summary()
+```
+
+## Questions and solutions
+
+**Do the estimates support the linear relationship assumed by the original model?**
+
+> **Answer:** No. When `mo_age` is categorical, the odds of having no qualifications are
+> **lowest for the middle group** (group 3) rather than decreasing monotonically with age. This
+> non-linear (U-shaped or plateau) pattern is masked when age is modelled as continuous.
+
+**Does handling of `mo_age` affect other findings?**
+
+> **Answer:** The estimates for `care`, `soch7`, and `invbwt` change only slightly. The
+> substantive conclusions remain the same — missingness does not appear to have substantially
+> biased the complete case estimates for the primary variables of interest.
+
+---
+
+# Optional: 1.6 Adding Auxiliary Variables
+
+In large datasets there are often variables **not in the model of interest** that can substantially
+improve imputation. Including them is particularly important when they are:
+
+1. Correlated with partially observed variables, **and**
+2. Observed when those variables are missing
+
+If they also predict missingness, they provide additional bias correction.
+
+The two candidate auxiliary variables here are:
+
+- `bsag`: behavioural score at age 7 — potentially on the causal path between early-life
+  factors and qualifications, so **excluded from the analysis model** but fine to include in
+  the imputation model (which is a joint model, not a conditional one)
+- `fammove`: number of family moves — same reasoning
+
+## Check correlation with outcome
+
+```{r aux-outcome}
+library(gtsummary)
+
+glm(
+  noqual2 ~ soch7 + care + invbwt + factor(mo_age_cat) + fammove + bsag,
+  family = binomial,
+  data   = ncds
+) |>
+  tbl_regression(exponentiate = TRUE)
+```
+
+> **Answer:** Both `fammove` and `bsag` are significantly associated with `noqual2`.
+> Including them in the imputation model should improve it.
+
+## Check association with missingness
+
+```{r aux-missingness}
+ncds$resp <- ifelse(is.na(ncds$noqual2), 0, 1)
+
+model2 <- glm(
+  resp ~ soch7 + care + invbwt + factor(mo_age_cat) + fammove + bsag,
+  data   = ncds,
+  family = binomial(link = "logit")
+)
+
+summary(model2)
+```
+
+> **Answer:** Both `fammove` and `bsag` are also associated with missingness in `noqual2`.
+> This makes them doubly valuable as auxiliary variables.
+
+## Check missing data patterns
+
+```{r aux-pattern}
+md.pattern(ncds[, c("noqual2", "bsag", "fammove")])
+```
+
+> **Answer:** Where `noqual2` is missing, `bsag` and `fammove` are also frequently missing.
+> This limits how much they can help — they cannot inform imputation of `noqual2` when they
+> are themselves missing. This has implications for **study design**: if re-designing the study,
+> we would prioritise collecting auxiliary variables like `bsag` to address future missing data.
+
+## Run MI with auxiliary variables
+
+```{r mi3-run, cache=TRUE}
+ncds3 <- ncds |>
+  mutate(
+    mo_age_cat = factor(mo_age_cat, ordered = TRUE),
+    bsag       = as.numeric(bsag),
+    fammove    = as.numeric(fammove)
+  )
+
+vars3 <- c("care", "soch7", "noqual2", "invbwt", "bsag", "fammove", "mo_age_cat")
+
+meth3 <- make.method(ncds3)
+meth3[] <- ""
+meth3[c("care", "soch7", "noqual2")]    <- "logreg"
+meth3[c("invbwt", "bsag", "fammove")]   <- "norm"
+meth3["mo_age_cat"]                      <- "polr"
+
+imp3 <- mice(ncds3[, vars3], method = meth3[vars3], m = 15, maxit = 10, seed = 1389)
+```
+
+## Analyse and pool
+
+```{r mi3-analyse}
+fit3 <- with(
+  imp3,
+  glm(
+    noqual2 ~ care + soch7 + invbwt + factor(mo_age_cat, ordered = FALSE),
+    family = binomial(link = "logit")
+  )
+)
+
+summary(pool(fit3))
+```
+
+> The results are shown in Table 2, column MI 3. Estimates are very similar to MI 2, consistent
+> with the auxiliary variables having limited impact due to their own missingness patterns.
+
+---
+
+# Discussion and Conclusions
+
+In this example, results from the complete records analysis and all three MI models are very
+similar. This is reassuring — it suggests that **missing data has not substantially biased the
+complete records analysis** in this instance.
+
+## When results agree
+
+MI has provided reassurance. In a publication, we would report both analyses and note the
+consistency.
+
+## When results diverge
+
+If complete case and MI results differ substantially, we must understand the mechanism. Did
+MAR hold in complete cases? Is there a variable strongly predicting missingness that was
+omitted from the imputation model?
+
+## What we have not covered
+
+- **Out-of-range imputed values:** Check whether imputed values fall within the range of
+  observed values. Large proportions outside the range suggest the imputation model needs
+  revision (consider Gelman's posterior predictive check).
+- **Non-linear and interaction terms:** Adding derived variables (e.g., age²) or interaction
+  terms within the imputation model requires care; these are not covered here.
+- **Subset imputation:** Imputing variables only relevant to a subgroup (e.g., cigarettes/day
+  only for smokers) requires special handling in `mice`; see `?mice` for examples.
+- **Sensitivity to the MAR assumption:** All imputations here assume MAR. Ideally, we would
+  conduct sensitivity analyses to assess robustness to MNAR.
+- **Reproducibility check:** For politically sensitive results, replicate using a different
+  package/software to guard against implementation-specific errors.
+
+## References
+
+1. Kenward MG, Carpenter JR. Multiple imputation: current perspectives. *Statistical Methods
+   in Medical Research*. 2007;16:199–218.
+2. Quartagno M, Carpenter JR. Multiple imputation for discrete data: Evaluation of the joint
+   latent normal model. *Biometrical Journal*. 2019;61:1003–1019.
